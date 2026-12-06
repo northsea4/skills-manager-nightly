@@ -1,0 +1,203 @@
+name: Nightly Build (macOS-arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_mode:
+        description: "Release publishing mode"
+        required: true
+        default: "dated"
+        type: choice
+        options:
+          - dated
+          - rolling
+          - artifact-only
+  push:
+    tags:
+      - 'nightly-*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-latest
+    name: Build macOS-arm64 (DMG + CLI)
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build CLI binary (macOS-arm64)
+        run: >-
+          cargo build --release
+          --manifest-path src-tauri/Cargo.toml
+          --bin skills-manager-cli
+          --target aarch64-apple-darwin
+
+      - name: Build Tauri app & DMG (unsigned, no updater artifacts)
+        run: |
+          set -euo pipefail
+          OVERRIDE_CONF="$RUNNER_TEMP/tauri-nightly.conf.json"
+          printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$OVERRIDE_CONF"
+          npx tauri build \
+            --target aarch64-apple-darwin \
+            --bundles app,dmg \
+            --config "$OVERRIDE_CONF"
+
+      - name: Stage build artifacts
+        id: stage
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          BUILD_DATE=$(date -u +%Y%m%d)
+          STAGE_DIR="$RUNNER_TEMP/nightly-assets"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          DMG_PATH=$(find "src-tauri/target/aarch64-apple-darwin/release/bundle/dmg" -maxdepth 1 -name '*.dmg' | head -n 1)
+          APP_PATH="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/skills-manager.app"
+          CLI_PATH="src-tauri/target/aarch64-apple-darwin/release/skills-manager-cli"
+
+          if [ -z "$DMG_PATH" ] || [ ! -f "$DMG_PATH" ]; then
+            echo "Expected DMG not found under bundle/dmg" >&2
+            exit 1
+          fi
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Expected .app bundle not found at $APP_PATH" >&2
+            exit 1
+          fi
+          if [ ! -f "$CLI_PATH" ]; then
+            echo "Expected CLI binary not found at $CLI_PATH" >&2
+            exit 1
+          fi
+
+          cp "$DMG_PATH" "$STAGE_DIR/skills-manager_${VERSION}_${SHORT_SHA}_aarch64.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" \
+            "$STAGE_DIR/skills-manager_${VERSION}_${SHORT_SHA}_aarch64.app.zip"
+          cp "$CLI_PATH" "$STAGE_DIR/skills-manager-cli-macOS-arm64"
+          chmod +x "$STAGE_DIR/skills-manager-cli-macOS-arm64"
+
+          (cd "$STAGE_DIR" && shasum -a 256 * > SHA256SUMS.txt)
+          ls -lh "$STAGE_DIR"
+
+          {
+            echo "version=$VERSION"
+            echo "short_sha=$SHORT_SHA"
+            echo "build_date=$BUILD_DATE"
+            echo "stage_dir=$STAGE_DIR"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: skills-manager-macos-arm64-${{ steps.stage.outputs.version }}-${{ steps.stage.outputs.short_sha }}
+          path: ${{ steps.stage.outputs.stage_dir }}/*
+          retention-days: 14
+
+      - name: Publish GitHub Prerelease
+        if: inputs.release_mode != 'artifact-only'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_MODE: ${{ inputs.release_mode || 'dated' }}
+          VERSION: ${{ steps.stage.outputs.version }}
+          SHORT_SHA: ${{ steps.stage.outputs.short_sha }}
+          BUILD_DATE: ${{ steps.stage.outputs.build_date }}
+          STAGE_DIR: ${{ steps.stage.outputs.stage_dir }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${{ github.ref }}" == refs/tags/nightly-* ]]; then
+            TAG="${{ github.ref_name }}"
+          elif [ "$RELEASE_MODE" = "rolling" ]; then
+            TAG="nightly"
+          else
+            TAG="nightly-${BUILD_DATE}-${SHORT_SHA}"
+          fi
+
+          PREV_TAG=$(git tag --sort=-creatordate -l 'nightly-*' | grep -v "^${TAG}$" | head -n 1 || true)
+          if [ -n "$PREV_TAG" ]; then
+            COMMITS=$(git log --oneline "${PREV_TAG}..HEAD" | head -n 30)
+            RANGE_DESC="Commits since \`${PREV_TAG}\`"
+          else
+            COMMITS=$(git log -n 20 --oneline)
+            RANGE_DESC="Recent 20 commits"
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## Skills Manager Nightly (${VERSION} / \`${SHORT_SHA}\`)
+
+          - **Platform**: macOS Apple Silicon (\`aarch64-apple-darwin\`)
+          - **Commit**: \`${GITHUB_SHA}\`
+          - **Built at (UTC)**: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
+
+          ### Installation (macOS Gatekeeper)
+
+          This is an unsigned personal fork build (no Apple Developer ID notarization). After copying \`skills-manager.app\` into \`/Applications\`, clear the quarantine attribute once:
+
+          \`\`\`bash
+          xattr -cr /Applications/skills-manager.app
+          # If using the standalone CLI binary:
+          xattr -cr ./skills-manager-cli-macOS-arm64 && chmod +x ./skills-manager-cli-macOS-arm64
+          \`\`\`
+
+          ### ${RANGE_DESC}
+
+          \`\`\`
+          ${COMMITS}
+          \`\`\`
+          EOF
+
+          TITLE="Skills Manager Nightly v${VERSION} (${BUILD_DATE}-${SHORT_SHA})"
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            if [ "$RELEASE_MODE" = "rolling" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "github-actions[bot]@users.noreply.github.com"
+              git tag -f "$TAG" "$GITHUB_SHA"
+              git push -f origin "refs/tags/${TAG}"
+            fi
+            gh release edit "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease
+            gh release upload "$TAG" "$STAGE_DIR"/* \
+              --repo "${{ github.repository }}" \
+              --clobber
+          else
+            gh release create "$TAG" "$STAGE_DIR"/* \
+              --repo "${{ github.repository }}" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease
+          fi
