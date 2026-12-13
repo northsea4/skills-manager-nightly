@@ -205,14 +205,17 @@ enum SkillsCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Re-point an installed skill at a git source in place, keeping its id,
-    /// tags, preset membership and deployments.
+    /// Re-point an installed skill in place, keeping its id, tags, presets and deployments.
+    #[command(group(clap::ArgGroup::new("source").required(true).args(["git_url", "local_path"])))]
     SetSource {
         /// Skill ref (id / name / dir basename / central path)
         reference: String,
         /// Git URL or owner/repo, optionally a GitHub tree URL encoding branch and subpath
         #[arg(long = "git-url")]
-        git_url: String,
+        git_url: Option<String>,
+        /// Bind an existing skill directory with matching content. Never copies files.
+        #[arg(long, conflicts_with_all = ["subpath", "branch", "force"])]
+        local_path: Option<String>,
         /// Subpath inside the repo. Pass "" if the skill is at the repo root.
         /// Overrides a subpath encoded in the URL.
         #[arg(long)]
@@ -821,6 +824,24 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         central_repo::set_runtime_skills_dir_override(Some(skills_root.clone()));
     }
 
+    // Startup reindexes the library, replacing the recorded hash before we
+    // can compare it with the two directories. It also writes during previews.
+    if let Commands::Skills(SkillsArgs {
+        command:
+            SkillsCommand::SetSource {
+                local_path: Some(path),
+                reference,
+                dry_run,
+                ..
+            },
+    }) = &cli.command
+    {
+        let path = expand_path(path)?;
+        let report = cmd::set_local_source(reference, &path, *dry_run)?;
+        print_json(&report, cli.json);
+        return Ok(());
+    }
+
     let store = app_state::initialize_cli_store()?;
 
     match cli.command {
@@ -1060,11 +1081,12 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
         }
         SkillsCommand::SetSource {
             reference,
-            git_url,
+            git_url: Some(git_url),
             subpath,
             branch,
             force,
             dry_run,
+            ..
         } => {
             let skill = resolve_skill(store, &reference)?;
             let report = cmd::set_git_source_internal(
@@ -1080,6 +1102,7 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             .map_err(map_app_err)?;
             print_json(&report, json);
         }
+        SkillsCommand::SetSource { .. } => unreachable!("local source handled before startup"),
         SkillsCommand::Adopt {
             paths,
             git_url,
@@ -1544,25 +1567,7 @@ fn resolve_skill(
     store: &SkillStore,
     reference: &str,
 ) -> anyhow::Result<app_lib::core::skill_store::SkillRecord> {
-    let matches: Vec<_> = store
-        .get_all_skills()?
-        .into_iter()
-        .filter(|skill| {
-            skill.id == reference
-                || skill.name == reference
-                || skill.central_path == reference
-                || Path::new(&skill.central_path)
-                    .file_name()
-                    .and_then(|v| v.to_str())
-                    == Some(reference)
-        })
-        .collect();
-
-    match matches.len() {
-        1 => Ok(matches.into_iter().next().unwrap()),
-        0 => Err(anyhow!("skill not found: {reference}")),
-        _ => Err(anyhow!("skill reference is ambiguous: {reference}")),
-    }
+    Ok(cmd::resolve_skill_reference(&store.get_all_skills()?, reference)?.clone())
 }
 
 fn collect_files(root: &Path) -> anyhow::Result<Vec<String>> {
@@ -3897,6 +3902,31 @@ fn print_json<T: Serialize>(value: &T, json: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn set_source_requires_one_source_and_keeps_git_options_git_only() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["sm", "skills", "set-source", "id"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        let git = ["--git-url", "o/r", "--branch", "main", "--subpath", "", "--force"];
+        assert!(parse(&git).is_ok());
+        assert!(parse(&["--local-path", "new", "--dry-run", "--json"]).is_ok());
+        for extra in [
+            vec!["--git-url", "owner/repo"],
+            vec!["--branch", "main"],
+            vec!["--subpath", ""],
+            vec!["--force"],
+        ] {
+            let mut args = vec!["--local-path", "new"];
+            args.extend(extra);
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+
     /// An agent has to name the directory that is in the way and say the
     /// contents survived. Flattening the refusal into one sentence is what
     /// made that impossible, so the paths must reach the envelope as data.

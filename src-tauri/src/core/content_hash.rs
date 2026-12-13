@@ -296,6 +296,19 @@ pub fn hash_directory(dir: &Path) -> Result<String> {
     Ok(hash_entries(&list_content_files(dir)))
 }
 
+/// An incomplete comparison must never authorize a source change.
+pub(crate) fn hash_directory_strict(dir: &Path) -> Result<String> {
+    let entries = list_content_files_strict(dir)?;
+    anyhow::ensure!(
+        entries
+            .iter()
+            .any(|e| matches!(e.relative_path.as_str(), "SKILL.md" | "skill.md")),
+        "Expected a regular SKILL.md or skill.md in {}",
+        dir.display()
+    );
+    hash_entries_reading(&entries, true)
+}
+
 /// True when `content` is text this may safely fold: valid UTF-8 with no NUL.
 ///
 /// Both halves are needed, and both are deliberately stricter than git's

@@ -560,6 +560,46 @@ fn read_skill_files() -> Result<Vec<SkillMetaFile>> {
     read_json_files(metadata_dir().join("skills"))
 }
 
+/// A source change bypasses startup reindex. Refuse a stale row instead of
+/// overwriting a move, deletion or source change from a newer sync snapshot.
+pub(crate) fn source_metadata(skill: &SkillRecord) -> Result<Option<SkillMetaFile>> {
+    if !metadata_exists() {
+        return Ok(None);
+    }
+    if !has_complete_skill_snapshot() || !skill_metadata::is_portable_dir_name(&skill.id) {
+        bail!("Incomplete skill snapshot or invalid skill id");
+    }
+    let path = metadata_dir()
+        .join("skills")
+        .join(format!("{}.json", skill.id));
+    if !crate::core::path_guard::is_path_safe(&central_repo::skills_dir(), &path)
+        || !fs::symlink_metadata(&path)?.is_file()
+    {
+        bail!("Invalid skill metadata path: {}", path.display());
+    }
+    let meta: SkillMetaFile = serde_json::from_slice(&fs::read(path)?)?;
+    if meta.skill_id != skill.id
+        || meta.path != relative_skill_path(&skill.central_path)?
+        || meta.source.source_type != skill.source_type
+        || meta.source.branch != skill.source_branch
+        || meta.source.subpath != skill.source_subpath
+        || (!matches!(skill.source_type.as_str(), "local" | "import")
+            && meta.source.ref_ != skill.source_ref)
+    {
+        bail!("Skill metadata changed. Refresh the library and retry");
+    }
+    Ok(Some(meta))
+}
+
+pub(crate) fn write_source_metadata(meta: &SkillMetaFile) -> Result<()> {
+    atomic_write_json(
+        &metadata_dir()
+            .join("skills")
+            .join(format!("{}.json", meta.skill_id)),
+        meta,
+    )
+}
+
 fn central_repo_has_valid_skill_dirs() -> Result<bool> {
     let skills_dir = central_repo::skills_dir();
     if !skills_dir.exists() {
