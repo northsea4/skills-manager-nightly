@@ -29,6 +29,7 @@
 //! small text file, so it can still be removed when the locked binary cannot.
 
 use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -180,13 +181,41 @@ pub fn ensure_bridge(app_version: &str) {
 }
 
 fn ensure_bridge_inner(app_version: &str) -> Result<PathBuf> {
-    // Fast path: this version already published and still present. Checked
-    // before anything is removed so an ordinary launch does not spend 15 MB of
-    // copying, and so a running agent's binary is not disturbed for no reason.
-    if read_stamp().as_deref() == Some(app_version) && bridge_path().is_file() {
-        return Ok(bridge_path());
+    ensure_from(&bundled_cli()?, app_version)
+}
+
+fn binary_hash(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash)?;
+    Ok(hash.finalize().into())
+}
+
+fn matches_bundle(source: &Path, target: &Path) -> std::io::Result<bool> {
+    let metadata = std::fs::symlink_metadata(target)?;
+    if !metadata.is_file() || metadata.len() != source.metadata()?.len() {
+        return Ok(false);
     }
-    publish_from(&bundled_cli()?, app_version)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o100 == 0 {
+            return Ok(false);
+        }
+    }
+    Ok(binary_hash(source)? == binary_hash(target)?)
+}
+
+fn ensure_from(source: &Path, app_version: &str) -> Result<PathBuf> {
+    // Several builds can share a package version. Compare the actual files
+    // on the startup worker, keeping the existing stamp format for agents.
+    let target = bridge_path();
+    if read_stamp().as_deref() == Some(app_version)
+        && matches_bundle(source, &target).unwrap_or(false)
+    {
+        return Ok(target);
+    }
+    publish_from(source, app_version)
 }
 
 fn publish_from(source: &Path, app_version: &str) -> Result<PathBuf> {
@@ -270,6 +299,37 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\necho 'skills-manager-cli {reports}'\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_version_refreshes_changed_bytes_and_leaves_a_matching_copy_alone() {
+        use std::os::unix::fs::MetadataExt;
+        let _lock = central_repo::test_base_dir_lock();
+        let tmp = tempdir().unwrap();
+        central_repo::set_test_home_dir_override(Some(tmp.path().to_path_buf()));
+        let source = fake_cli(tmp.path(), "9.9.9");
+        let target = ensure_from(&source, "9.9.9").unwrap();
+        let original = std::fs::metadata(&target).unwrap().ino();
+        ensure_from(&source, "9.9.9").unwrap();
+        assert_eq!(std::fs::metadata(&target).unwrap().ino(), original);
+
+        let old = std::fs::read_to_string(&source).unwrap();
+        let new = old.replace("skills-manager-cli", "skills-manager-CLI");
+        assert_eq!(old.len(), new.len());
+        assert_ne!(old, new);
+        std::fs::write(&source, &new).unwrap();
+        ensure_from(&source, "9.9.9").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), new);
+        assert_eq!(read_stamp().as_deref(), Some("9.9.9"));
+
+        std::fs::write(&target, "truncated").unwrap();
+        ensure_from(&source, "9.9.9").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), new);
+        std::fs::write(&source, "broken").unwrap();
+        assert!(ensure_from(&source, "9.9.9").is_err());
+        assert!(read_stamp().is_none());
+        central_repo::set_test_home_dir_override(None);
     }
 
     #[cfg(unix)]
