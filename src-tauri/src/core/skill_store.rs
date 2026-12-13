@@ -223,14 +223,43 @@ impl SkillStore {
 
     pub fn get_all_skills(&self) -> Result<Vec<SkillRecord>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let mut stmt = Self::all_skills_statement(&conn)?;
+        let rows = stmt.query_map([], map_skill_row)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    fn all_skills_statement(conn: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
+        conn.prepare(
             "SELECT id, name, description, source_type, source_ref, source_ref_resolved, source_subpath,
                     source_branch, source_revision, remote_revision, central_path, content_hash, enabled,
                     created_at, updated_at, status, update_status, last_checked_at, last_check_error
              FROM skills ORDER BY name",
-        )?;
+        )
+    }
+
+    /// Missing even one row could hide an ambiguous name or an existing binding.
+    pub(crate) fn query_skills_strict(conn: &Connection) -> Result<Vec<SkillRecord>> {
+        let mut stmt = Self::all_skills_statement(conn)?;
         let rows = stmt.query_map([], map_skill_row)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn bind_local_source(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        path: &str,
+        hash: &str,
+    ) -> Result<()> {
+        let count = tx.execute(
+            "UPDATE skills SET source_type = 'local', source_ref = ?1,
+             source_ref_resolved = NULL, source_subpath = NULL, source_branch = NULL,
+             source_revision = NULL, remote_revision = NULL, content_hash = ?2,
+             update_status = 'local_only', last_check_error = NULL, last_checked_at = NULL,
+             updated_at = ?3 WHERE id = ?4",
+            params![path, hash, chrono::Utc::now().timestamp_millis(), id],
+        )?;
+        anyhow::ensure!(count == 1, "Skill disappeared during source change");
+        Ok(())
     }
 
     pub fn get_skill_by_id(&self, id: &str) -> Result<Option<SkillRecord>> {

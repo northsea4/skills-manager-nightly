@@ -7,6 +7,9 @@ use std::time::Instant;
 use tauri::State;
 use walkdir::WalkDir;
 
+mod local_source;
+pub use local_source::{resolve_skill_reference, set_local_source};
+
 use crate::core::{
     audit_log::AuditDraft,
     central_repo,
@@ -3970,7 +3973,7 @@ mod tests {
         dir
     }
 
-    fn sample_skill(id: &str, name: &str, central_path: &Path) -> SkillRecord {
+    pub(super) fn sample_skill(id: &str, name: &str, central_path: &Path) -> SkillRecord {
         SkillRecord {
             id: id.to_string(),
             name: name.to_string(),

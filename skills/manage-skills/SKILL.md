@@ -249,6 +249,35 @@ When skills already live in an agent's directory (e.g. installed via `npx skills
 
 `--git-url` only applies at the moment of adoption, while the directory is still unmanaged. Once a skill is in the library, use `set-source` below.
 
+## Re-point a skill at a local directory
+
+Use `--local-path` when a source moves or an installed Git skill should follow
+a local checkout. Pass the directory containing `SKILL.md` or `skill.md`.
+The previous source can be missing. Prefer the installed skill ID.
+
+```bash
+"$SM" --json skills set-source "$ID" --local-path "$HOME/repo/my-skill" --dry-run
+# After checking can_apply and the resolved local_path
+"$SM" --json skills set-source "$ID" --local-path "$HOME/repo/my-skill"
+```
+
+The preview leaves the library untouched. It reports `previous_source_type`,
+`previous_source_ref`, the canonical `local_path`, and three hashes.
+`source_hash` and `library_hash` come from disk using the manager's content
+rules. An outdated or missing `recorded_hash` is flagged by `recorded_hash_stale`
+and repaired on apply only when the two directories match.
+
+Check `can_apply` even on a successful preview. A `conflict` explains a content
+difference, a duplicate binding or an overlapping deployment. Reconcile edits
+before retrying. Invalid paths and ambiguous references fail the command.
+`--force`, `--branch` and `--subpath` are Git-only options.
+
+Applying changes only source metadata and reports `applied`. Repeating the
+same binding returns `applied: false`. No files are copied or deployed.
+The ID, installed name, tags, presets and deployment targets stay in place.
+A normal reindex retains the local path in the existing database. Sync metadata
+omits machine-specific paths, so a fresh database needs a new binding.
+
 ## Re-point a skill at a git source
 
 ```bash
