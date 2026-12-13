@@ -98,6 +98,9 @@ jobs:
             echo "Expected CLI binary not found at $CLI_PATH" >&2
             exit 1
           fi
+          for cli in "$CLI_PATH" "$APP_PATH/Contents/MacOS/skills-manager-cli"; do
+            "$cli" skills set-source --help | grep -F -- '--local-path'
+          done
 
           cp "$DMG_PATH" "$STAGE_DIR/skills-manager_${VERSION}_${SHORT_SHA}_aarch64.dmg"
           ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" \
