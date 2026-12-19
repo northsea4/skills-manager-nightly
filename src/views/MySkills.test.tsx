@@ -18,7 +18,7 @@ const skills: ManagedSkill[] = ["alpha", "beta"].map((id) => ({
   source_revision: null, remote_revision: null, update_status: "update_available",
   last_checked_at: null, last_check_error: null, central_path: `/fixture/${id}`,
   enabled: true, created_at: 0, updated_at: 0, status: "ok", targets: [],
-  preset_ids: ["preset"], tags: [],
+  preset_ids: ["preset"], tags: [], note: "",
 }));
 const app = {
   viewedPreset: { id: "preset", name: "Test" }, activePreset: { id: "preset" },
@@ -80,7 +80,7 @@ describe.each(["grid", "list"] as const)("MySkills %s accessibility", (mode) => 
     click(Array.from(node.querySelectorAll("button")).find((b) => b.textContent === "common.cancel")!);
     await act(async () => {});
     expect(node.textContent).not.toContain("mySkills.deleteConfirm");
-    expect(mocks.invoke).not.toHaveBeenCalled();
+    expect(mocks.invoke.mock.calls.filter(([command]) => command !== "git_backup_status")).toEqual([]);
     expect(node.querySelectorAll('[aria-label="mySkills.moreActions"]')).toHaveLength(2);
     expect(mocks.openDetail).not.toHaveBeenCalled();
   });
