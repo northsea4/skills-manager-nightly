@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useParams, useNavigate, Navigate } from "react-router-dom";
+import { useParams, useNavigate } from "react-router-dom";
 import {
   ChevronRight,
+  Link2,
   Download,
   FileText,
   Globe,
@@ -28,6 +29,8 @@ import { useApp } from "../context/AppContext";
 import { useSkillViewMode } from "../hooks/useSkillViewMode";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { PresetBar } from "../components/PresetBar";
+import { PresetMenu } from "../components/PresetMenu";
+import { usePresetActions } from "../hooks/usePresetActions";
 import { AgentIcon } from "../components/AgentIcon";
 import { DetailSheet } from "../components/DetailSheet";
 import { SegmentedTabs } from "../components/SegmentedTabs";
@@ -35,18 +38,28 @@ import { DetailEmptyPaper, DetailPaper } from "../components/DetailPaper";
 import { SkillMarkdown } from "../components/SkillMarkdown";
 import { DocumentDiffViewer } from "../components/DocumentDiffViewer";
 import * as api from "../lib/tauri";
-import type { ManagedSkill, ProjectSkill } from "../lib/tauri";
+import type { ManagedSkill, Preset, ProjectSkill, ToolCategory } from "../lib/tauri";
 import { getErrorMessage } from "../lib/error";
 import { normalizeSkillSearch, skillSearchMatches } from "../lib/skillSearch";
 import { getTagActiveColor, getTagColor, pruneStaleTagFilters, UNTAGGED_FILTER } from "../lib/skillTags";
 import { AddSkillsSheet } from "../components/AddSkillsSheet";
 import { useMultiSelect } from "../hooks/useMultiSelect";
+import { undeployFailureMessage, useGuardedRemoval } from "../hooks/useGuardedRemoval";
+import { alsoReadBy, readersOf } from "../lib/sharedFolders";
 import { MultiSelectToolbar } from "../components/MultiSelectToolbar";
-import type { WorkspaceConfig } from "./workspaceConfigs";
+
+// shortcut: compares folder paths textually (case-folded, separators unified);
+// the backend already matched them canonically, this only finds the owner agent.
+const normPath = (path: string) => path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+/** Last two segments of a folder, e.g. `.agents\skills`. */
+const shortFolder = (path: string) =>
+  path.split(/[\\/]/).filter(Boolean).slice(-2).join(path.includes("\\") ? "\\" : "/");
 
 interface WorkspaceSkillCardTag {
   label: string;
   className: string;
+  title?: string;
+  icon?: ReactNode;
 }
 
 interface WorkspaceSkillCardStatus {
@@ -66,13 +79,15 @@ function WorkspaceSkillCard({
   actionsHover = false,
   selectable = false,
   selected = false,
+  className,
   onClick,
 }: {
   viewMode: "grid" | "list";
   title: string;
   description?: string | null;
   tags?: WorkspaceSkillCardTag[];
-  status: WorkspaceSkillCardStatus;
+  /** Left out when there is nothing to tell; the actions then sit by the title. */
+  status?: WorkspaceSkillCardStatus | null;
   fileCount?: number;
   active?: boolean;
   actions?: ReactNode;
@@ -80,6 +95,7 @@ function WorkspaceSkillCard({
   /** Multi-select mode: the leading slot becomes a checkbox and clicks select. */
   selectable?: boolean;
   selected?: boolean;
+  className?: string;
   onClick: () => void;
 }) {
   const leadingSlot = selectable
@@ -101,7 +117,8 @@ function WorkspaceSkillCard({
       <div
         className={cn(
           "app-panel group relative flex cursor-pointer items-center gap-3.5 rounded-xl border-transparent px-3.5 py-3 transition-all hover:border-border hover:bg-surface-hover",
-          selectable && selected && "ring-1 ring-accent border-accent/40"
+          selectable && selected && "ring-1 ring-accent border-accent/40",
+          className
         )}
         onClick={onClick}
       >
@@ -122,20 +139,24 @@ function WorkspaceSkillCard({
             {tags.map((tag) => (
               <span
                 key={tag.label}
+                title={tag.title}
                 className={cn(
                   "inline-flex items-center rounded-full px-1.5 py-0.5 text-[11px] font-medium",
                   tag.className
                 )}
               >
+                {tag.icon}
                 {tag.label}
               </span>
             ))}
           </div>
         )}
         <div className="flex shrink-0 items-center gap-2.5">
-          <span className={cn("rounded-full px-2 py-0.5 text-[12px] font-medium", status.className)}>
-            {status.label}
-          </span>
+          {status && (
+            <span className={cn("rounded-full px-2 py-0.5 text-[12px] font-medium", status.className)}>
+              {status.label}
+            </span>
+          )}
           {fileCount > 0 && (
             <span className="flex items-center gap-1 text-[12px] text-faint">
               <FileText className="h-3 w-3" />
@@ -161,7 +182,8 @@ function WorkspaceSkillCard({
     <div
       className={cn(
         "app-panel group relative flex h-full cursor-pointer flex-col overflow-hidden shadow-card transition-all hover:-translate-y-px hover:border-border hover:shadow-card-hover",
-        selectable && selected && "ring-1 ring-accent border-accent/40"
+        selectable && selected && "ring-1 ring-accent border-accent/40",
+        className
       )}
       onClick={onClick}
     >
@@ -181,9 +203,14 @@ function WorkspaceSkillCard({
             {fileCount}
           </span>
         )}
+        {!status && actions && (
+          <div className="-my-1 -mr-1.5 flex shrink-0 items-center opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 has-[:disabled]:opacity-100">
+            {actions}
+          </div>
+        )}
       </div>
       <div className="px-3.5 pb-3">
-        <p className="truncate text-[13px] leading-[18px] text-muted">
+        <p className="line-clamp-2 text-[13px] leading-[18px] text-muted">
           {description || "-"}
         </p>
         {tags.length > 0 && (
@@ -191,23 +218,27 @@ function WorkspaceSkillCard({
             {tags.map((tag) => (
               <span
                 key={tag.label}
+                title={tag.title}
                 className={cn(
                   "inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium",
                   tag.className
                 )}
               >
+                {tag.icon}
                 {tag.label}
               </span>
             ))}
           </div>
         )}
       </div>
-      <div className="mt-auto flex items-center justify-between gap-2 border-t border-border-faint px-3.5 py-2.5">
-        <span className={cn("rounded-full px-2 py-0.5 text-[12px] font-medium", status.className)}>
-          {status.label}
-        </span>
-        {actions && <div className="flex shrink-0 items-center gap-1.5">{actions}</div>}
-      </div>
+      {status && (
+        <div className="mt-auto flex items-center justify-between gap-2 border-t border-border-faint px-3.5 py-2.5">
+          <span className={cn("rounded-full px-2 py-0.5 text-[12px] font-medium", status.className)}>
+            {status.label}
+          </span>
+          {actions && <div className="flex shrink-0 items-center gap-1.5">{actions}</div>}
+        </div>
+      )}
     </div>
   );
 }
@@ -242,7 +273,7 @@ function getLocalStatusMeta(t: (key: string) => string, status: ProjectSkill["sy
   }
 }
 
-export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
+export function WorkspaceView() {
   const { agentKey } = useParams<{ agentKey?: string }>();
   const navigate = useNavigate();
   const { t } = useTranslation();
@@ -253,7 +284,15 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
   const [tagFilters, setTagFilters] = useState<Set<string>>(new Set());
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [removingLocalSkillId, setRemovingLocalSkillId] = useState<string | null>(null);
-  const [localSkills, setLocalSkills] = useState<ProjectSkill[]>([]);
+  const { attempt: attemptRemoval, dialog: removalDialog } = useGuardedRemoval();
+  // The scan also returns skills from folders the agent also reads (#696),
+  // flagged `shared_from`. They are shown read-only and kept out of every
+  // count and action, which all work on `localSkills`.
+  const [scannedSkills, setScannedSkills] = useState<ProjectSkill[]>([]);
+  const localSkills = useMemo(() => scannedSkills.filter((s) => !s.shared_from), [scannedSkills]);
+  const sharedSkills = useMemo(() => scannedSkills.filter((s) => !!s.shared_from), [scannedSkills]);
+  /** "all", "own", or one of the folders the agent also reads. */
+  const [pickedSource, setSourceFilter] = useState("all");
   const [localSkillsLoading, setLocalSkillsLoading] = useState(false);
   const [localActionKey, setLocalActionKey] = useState<string | null>(null);
   const [localDetailSkill, setLocalDetailSkill] = useState<ProjectSkill | null>(null);
@@ -270,26 +309,17 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
   const [batchRunning, setBatchRunning] = useState(false);
   const localDetailRequestRef = useRef(0);
 
-  // Cross-category redirect: a deep link like /global-workspace/openclaw should
-  // land on /lobster-workspace/openclaw. Compute it before any filtering so a
-  // category mismatch doesn't briefly render "agent not found".
-  const requestedTool = useMemo(
-    () => (agentKey ? tools.find((t) => t.key === agentKey) ?? null : null),
-    [agentKey, tools]
-  );
-  const needsRedirect =
-    !!agentKey &&
-    !!requestedTool &&
-    requestedTool.category !== config.category;
-  const redirectTarget = needsRedirect && requestedTool
-    ? (requestedTool.category === "lobster"
-        ? `/lobster-workspace/${requestedTool.key}`
-        : `/global-workspace/${requestedTool.key}`)
-    : null;
-
   const installedTools = useMemo(
-    () => tools.filter((t) => t.installed && t.enabled && t.category === config.category),
-    [tools, config.category]
+    () => tools.filter((t) => t.installed && t.enabled),
+    [tools]
+  );
+  // The overview shows one category at a time: a preset added there goes to
+  // every agent shown, and must not reach the other kind unnoticed.
+  const [category, setCategory] = useState<ToolCategory>("coding");
+  const hasBothCategories = new Set(installedTools.map((tool) => tool.category)).size > 1;
+  const overviewTools = useMemo(
+    () => hasBothCategories ? installedTools.filter((t) => t.category === category) : installedTools,
+    [category, hasBothCategories, installedTools]
   );
 
   const skillCountByAgent = useMemo(() => {
@@ -316,31 +346,32 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
   );
 
   // Preset actions must target what is actually rendered: a single agent when
-  // `currentTool` resolves, otherwise every installed agent in this category.
+  // `currentTool` resolves, otherwise every agent on the overview.
   // Falling back to the raw URL `agentKey` would let a stale deep link (a
   // bookmarked route for a since-disabled or uninstalled agent) mutate the
   // hidden agent while the overview is shown.
-  const presetBarAgentKeys = useMemo(
-    () => (currentTool ? [currentTool.key] : installedTools.map((t) => t.key)),
-    [currentTool, installedTools]
+  const presetAgents = useMemo(
+    () => (currentTool ? [currentTool] : overviewTools),
+    [currentTool, overviewTools]
   );
+  const presetAgentKeys = useMemo(() => presetAgents.map((t) => t.key), [presetAgents]);
   const currentToolKey = currentTool?.key ?? null;
 
   const localSkillsRequestRef = useRef(0);
   const loadLocalSkills = useCallback(async () => {
     const requestId = ++localSkillsRequestRef.current;
     if (!currentToolKey) {
-      setLocalSkills([]);
+      setScannedSkills([]);
       return;
     }
     setLocalSkillsLoading(true);
     try {
       const skills = await api.getGlobalLocalSkills(currentToolKey);
-      if (localSkillsRequestRef.current === requestId) setLocalSkills(skills);
+      if (localSkillsRequestRef.current === requestId) setScannedSkills(skills);
     } catch (error: unknown) {
       if (localSkillsRequestRef.current === requestId) {
         toast.error(getErrorMessage(error, t("common.error")));
-        setLocalSkills([]);
+        setScannedSkills([]);
       }
     } finally {
       if (localSkillsRequestRef.current === requestId) setLocalSkillsLoading(false);
@@ -351,7 +382,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
   useEffect(() => {
     if (!currentToolKey) {
       loadedAgentKeyRef.current = null;
-      setLocalSkills([]);
+      setScannedSkills([]);
       return;
     }
     if (loadedAgentKeyRef.current === currentToolKey) return;
@@ -377,7 +408,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
       const entries = await Promise.all(
         installedTools.map(async (tool) => {
           try {
-            const skills = await api.getGlobalLocalSkills(tool.key);
+            const skills = await api.getGlobalLocalSkills(tool.key, true);
             return [tool.key, skills.length] as const;
           } catch {
             // Keep the managed-count fallback for an agent that fails to scan.
@@ -410,6 +441,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
     setPullConfirmSkill(null);
     setDeleteLocalConfirmSkill(null);
     setTagFilters(new Set());
+    setSourceFilter("all");
   }, [currentTool?.key]);
 
   const agentSkills = useMemo(
@@ -424,28 +456,37 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
 
   const allLocalTags = useMemo(() => {
     const tags = new Set<string>();
-    for (const skill of localSkills) {
+    for (const skill of scannedSkills) {
       for (const tag of skill.tags) {
         if (tag.trim()) tags.add(tag);
       }
     }
     return Array.from(tags).sort((a, b) => a.localeCompare(b));
-  }, [localSkills]);
+  }, [scannedSkills]);
 
   // Prune tag filters whose pill disappeared (e.g. its last skill was deleted),
   // otherwise a stale filter silently hides everything. An empty list is also
-  // what a failed load and the overview leave behind (`setLocalSkills([])`), and
+  // what a failed load and the overview leave behind (`setScannedSkills([])`), and
   // that says nothing about which tags are valid — wait for a real list.
   useEffect(() => {
-    if (localSkills.length === 0) return;
-    const hasUntagged = localSkills.some((skill) => skill.tags.length === 0);
+    if (scannedSkills.length === 0) return;
+    const hasUntagged = scannedSkills.some((skill) => skill.tags.length === 0);
     setTagFilters((prev) => pruneStaleTagFilters(prev, allLocalTags, hasUntagged));
-  }, [allLocalTags, localSkills]);
+  }, [allLocalTags, scannedSkills]);
 
-  const visibleLocalSkills = useMemo(() => {
+  // A folder the agent no longer reads has no pill left to switch it off.
+  const sourceFilter =
+    pickedSource === "own" || currentTool?.also_reads.includes(pickedSource) ? pickedSource : "all";
+
+  const [visibleLocalSkills, visibleSharedSkills] = useMemo(() => {
     const q = normalizeSkillSearch(search);
-    return localSkills
+    const inSource = (skill: ProjectSkill) =>
+      sourceFilter === "all"
+      || (sourceFilter === "own" && !skill.shared_from)
+      || skill.shared_from === sourceFilter;
+    const visible = (list: ProjectSkill[]) => list
       .filter((skill) => {
+        if (!inSource(skill)) return false;
         if (!skillSearchMatches(q, [skill.name, skill.dir_name, skill.description])) return false;
         if (tagFilters.size > 0) {
           const wantUntagged = tagFilters.has(UNTAGGED_FILTER);
@@ -468,7 +509,22 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
           a.name.localeCompare(b.name)
         );
       });
-  }, [localSkills, search, tagFilters]);
+    // The read-only cards do not show a sync status, so they go by name alone.
+    const shared = visible(sharedSkills).sort((a, b) => a.name.localeCompare(b.name));
+    return [visible(localSkills), shared];
+  }, [localSkills, sharedSkills, search, sourceFilter, tagFilters]);
+
+  // Several agents can own one folder (Cline, Warp and a custom agent all use
+  // ~/.agents/skills): prefer one the user has enabled, custom agents first.
+  const ownerOf = (dir: string) => {
+    const owners = tools.filter((tool) => tool.key !== currentTool?.key && normPath(tool.skills_dir) === normPath(dir));
+    const live = owners.filter((tool) => tool.installed && tool.enabled);
+    return live.find((tool) => tool.is_custom) ?? live[0];
+  };
+  const openOwner = (dir: string) => {
+    const owner = ownerOf(dir);
+    if (owner) navigate(`/global-workspace/${owner.key}`);
+  };
 
   const inSyncLocalCount = useMemo(
     () => localSkills.filter((skill) => skill.sync_status === "in_sync").length,
@@ -506,7 +562,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
     filtered: visibleLocalSkills,
     getKey: localSkillKey,
     isItemActive: () => true,
-    filterSignal: JSON.stringify([search, [...tagFilters].sort()]),
+    filterSignal: JSON.stringify([search, [...tagFilters].sort(), sourceFilter]),
     scopeSignal: agentKey ?? "",
     escapeEnabled: !batchUnsyncConfirm && !batchDeleteConfirm,
   });
@@ -533,23 +589,31 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
     [visibleLocalSkills, selectedIds, managedLocalIds]
   );
 
+  const otherReaders = useMemo(
+    () => (agentKey ? alsoReadBy([agentKey], tools) : []),
+    [agentKey, tools]
+  );
   const handleBatchUnsync = async () => {
     if (!agentKey) return;
     setBatchRunning(true);
     let removed = 0;
-    let failed = 0;
+    const failures: string[] = [];
     try {
       for (const skill of selectedUnsyncable) {
         if (!skill.center_skill_id) continue;
         try {
-          await api.unsyncSkillFromTool(skill.center_skill_id, agentKey);
+          await api.unsyncSkillFromTool(skill.center_skill_id, agentKey, false, readersOf(agentKey, tools));
           removed++;
-        } catch {
-          failed++;
+        } catch (e) {
+          failures.push(undeployFailureMessage(e, t));
         }
       }
       if (removed > 0) toast.success(t("globalWorkspace.batchRemoved", { count: removed }));
-      if (failed > 0) toast.error(t("globalWorkspace.batchRemoveFailed", { count: failed }));
+      if (failures.length > 0) {
+        toast.error(
+          [t("globalWorkspace.batchRemoveFailed", { count: failures.length }), failures[0]].join(" — ")
+        );
+      }
       await Promise.all([refreshManagedSkills(), refreshTools(), loadLocalSkills()]);
     } finally {
       setBatchRunning(false);
@@ -584,11 +648,17 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
 
   const handleRemoveLocalManagedSkill = async (skill: ProjectSkill) => {
     if (!agentKey || !skill.center_skill_id || !managedLocalIds.has(skill.center_skill_id)) return;
+    const skillId = skill.center_skill_id;
     setRemovingLocalSkillId(skill.relative_path);
     try {
-      await api.unsyncSkillFromTool(skill.center_skill_id, agentKey);
-      await Promise.all([refreshManagedSkills(), refreshTools(), loadLocalSkills()]);
-      toast.success(t("globalWorkspace.removedToast", { name: skill.name }));
+      await attemptRemoval(
+        (force) => api.unsyncSkillFromTool(skillId, agentKey, force, readersOf(agentKey, tools)),
+        async () => {
+          await Promise.all([refreshManagedSkills(), refreshTools(), loadLocalSkills()]);
+          toast.success(t("globalWorkspace.removedToast", { name: skill.name }));
+        },
+        otherReaders
+      );
     } catch (e) {
       toast.error(getErrorMessage(e, t("common.error")));
     } finally {
@@ -704,17 +774,36 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
     []
   );
 
-  const handlePresetAdd = useCallback(async (skill: ManagedSkill, agentK: string) => {
-    await api.syncSkillToTool(skill.id, agentK);
-  }, []);
+  const handlePresetAdd = useCallback(
+    (preset: Preset) => api.addPresetToAgents(preset.id, presetAgentKeys),
+    [presetAgentKeys]
+  );
 
+  // usePresetActions has named the other readers, and reports the first failure's
+  // message; an edited copy is kept, and this says so in the user's language.
   const handlePresetRemove = useCallback(async (skill: ManagedSkill, agentK: string) => {
-    await api.unsyncSkillFromTool(skill.id, agentK);
-  }, []);
+    try {
+      await api.unsyncSkillFromTool(skill.id, agentK, false, readersOf(agentK, tools));
+    } catch (e) {
+      throw new Error(undeployFailureMessage(e, t));
+    }
+  }, [t, tools]);
 
   const handlePresetComplete = useCallback(async () => {
     await Promise.all([refreshManagedSkills(), refreshTools(), loadLocalSkills()]);
   }, [loadLocalSkills, refreshManagedSkills, refreshTools]);
+
+  const presetActions = usePresetActions({
+    scope: currentToolKey ?? category,
+    presets,
+    managedSkills,
+    agents: presetAgents,
+    existsInWorkspace: existsInGlobal,
+    onAddPreset: handlePresetAdd,
+    alsoReadBy: (keys) => alsoReadBy(keys, tools),
+    onRemoveSkill: handlePresetRemove,
+    onComplete: handlePresetComplete,
+  });
 
   const renderLocalSkillActions = (skill: ProjectSkill, variant: "grid" | "list") => {
     const uploadKey = `upload:${skill.relative_path}`;
@@ -781,12 +870,12 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
             }}
             disabled={removing}
             title={t("globalWorkspace.localSkills.removeManaged")}
-            className={cn(buttonClassName, "hover:bg-red-500/10 hover:text-red-500")}
+            className={buttonClassName}
           >
             {removing ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <Trash2 className="h-3.5 w-3.5" />
+              <Unlink className="h-3.5 w-3.5" />
             )}
           </button>
         ) : canDeleteLocal ? (
@@ -810,10 +899,6 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
     );
   };
 
-  if (redirectTarget) {
-    return <Navigate to={redirectTarget} replace />;
-  }
-
   if (installedTools.length === 0) {
     return (
       <div className="app-page">
@@ -821,9 +906,9 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
           <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-surface-hover">
             <Globe className="h-5 w-5 text-muted" />
           </div>
-          <p className="text-[13px] font-medium text-secondary">{t(config.i18nKeys.noAgents)}</p>
+          <p className="text-[13px] font-medium text-secondary">{t("globalWorkspace.noAgents")}</p>
           <p className="mt-1 max-w-[260px] text-[12px] leading-relaxed text-muted">
-            {t(config.i18nKeys.noAgentsHint)}
+            {t("globalWorkspace.noAgentsHint")}
           </p>
         </div>
       </div>
@@ -838,32 +923,37 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
             <div className="min-w-0 flex-1">
               <h1 className="app-page-title flex items-center gap-2.5">
                 <Globe className="h-5 w-5 text-accent" />
-                {t(config.i18nKeys.title)}
-                <span className="app-badge">{installedTools.length}</span>
+                {t("globalWorkspace.title")}
+                <span className="app-badge">{overviewTools.length}</span>
               </h1>
             </div>
+            <div className="flex items-center gap-2">
+              {hasBothCategories && (
+                <div className="app-segmented app-toolbar-segmented shrink-0">
+                  {(["coding", "lobster"] as const).map((key) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setCategory(key)}
+                      className={cn("app-segmented-button", category === key && "app-segmented-button-active")}
+                    >
+                      {t(`globalWorkspace.categories.${key}`)}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <PresetMenu key={category} actions={presetActions} />
+            </div>
           </div>
-
-          {presets.length > 0 && (
-            <PresetBar
-              presets={presets}
-              managedSkills={managedSkills}
-              agentKeys={presetBarAgentKeys}
-              existsInWorkspace={existsInGlobal}
-              onAddSkill={handlePresetAdd}
-              onRemoveSkill={handlePresetRemove}
-              onComplete={handlePresetComplete}
-            />
-          )}
         </div>
 
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-          {installedTools.map((tool) => {
+          {overviewTools.map((tool) => {
             const count = localCountByAgent[tool.key] ?? skillCountByAgent[tool.key] ?? 0;
             return (
               <button
                 key={tool.key}
-                onClick={() => navigate(`${config.basePath}/${tool.key}`)}
+                onClick={() => navigate(`/global-workspace/${tool.key}`)}
                 className="app-panel group flex items-center gap-3 p-3.5 text-left transition-all hover:border-border hover:bg-surface-hover"
               >
                 <AgentIcon
@@ -880,6 +970,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
             );
           })}
         </div>
+        {presetActions.dialogs}
       </div>
     );
   }
@@ -901,6 +992,24 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
             </h1>
             <p className="mt-1 truncate text-[13px] text-muted" title={currentTool.skills_dir}>
               {compactHomePath(currentTool.skills_dir)}
+              {currentTool.also_reads.map((dir) => {
+                const owner = ownerOf(dir);
+                return (
+                  <button
+                    key={dir}
+                    type="button"
+                    onClick={() => openOwner(dir)}
+                    disabled={!owner}
+                    className="ml-1.5 inline-flex items-center gap-1 rounded-full bg-surface-hover px-2 py-0.5 align-middle text-[12px] text-muted enabled:hover:text-secondary"
+                    title={owner
+                      ? t("globalWorkspace.localSkills.externalDirOwnerTooltip", { agent: currentTool.display_name, owner: owner.display_name })
+                      : t("globalWorkspace.localSkills.externalDirTooltip", { agent: currentTool.display_name })}
+                  >
+                    <Link2 className="h-3 w-3" />
+                    {compactHomePath(dir)}
+                  </button>
+                );
+              })}
               <span className="px-1.5">·</span>
               {t("globalWorkspace.localSkills.summary", {
                 total: localSkills.length,
@@ -911,7 +1020,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
           </div>
 
           <div className="flex min-w-0 flex-[2_1_520px] flex-wrap items-center justify-end gap-2">
-            <div className="relative w-full min-w-[220px] max-w-[320px]">
+            <div className="relative min-w-[220px] max-w-[320px] flex-1">
               <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
               <input
                 type="text"
@@ -979,6 +1088,8 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
           </div>
         </div>
 
+        <PresetBar key={currentToolKey} actions={presetActions} />
+
         {allLocalTags.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-[12px] text-muted">{t("mySkills.tags.filter")}</span>
@@ -993,7 +1104,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
             >
               {t("mySkills.tags.allTags")}
             </button>
-            {localSkills.some((s) => s.tags.length === 0) && (() => {
+            {scannedSkills.some((s) => s.tags.length === 0) && (() => {
               const isActive = tagFilters.has(UNTAGGED_FILTER);
               return (
                 <button
@@ -1043,18 +1154,38 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
           </div>
         )}
 
-        {/* Preset bar */}
-        {presets.length > 0 && (
-          <PresetBar
-            presets={presets}
-            managedSkills={managedSkills}
-            agentKeys={presetBarAgentKeys}
-            existsInWorkspace={existsInGlobal}
-            onAddSkill={handlePresetAdd}
-            onRemoveSkill={handlePresetRemove}
-            onComplete={handlePresetComplete}
-          />
-        )}
+        {/* Source filter (#696): only when the agent reads folders besides its own. */}
+        {currentTool.also_reads.length > 0 && (() => {
+          const sources: { key: string; label: ReactNode; count: number; title?: string }[] = [
+            { key: "all", label: t("globalWorkspace.localSkills.sourceAll"), count: scannedSkills.length },
+            { key: "own", label: t("globalWorkspace.localSkills.sourceOwn"), count: localSkills.length },
+            ...currentTool.also_reads.map((dir) => ({
+              key: dir,
+              label: <><Link2 className="h-3 w-3" />{compactHomePath(dir)}</>,
+              count: sharedSkills.filter((skill) => skill.shared_from === dir).length,
+              title: dir,
+            })),
+          ];
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[12px] text-muted">{t("globalWorkspace.localSkills.sourceLabel")}</span>
+              {sources.map((source) => (
+                <button
+                  key={source.key}
+                  onClick={() => setSourceFilter(source.key)}
+                  title={source.title}
+                  className={cn("inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-medium transition-colors",
+                    sourceFilter === source.key
+                      ? "bg-accent text-white dark:bg-accent dark:text-white"
+                      : "bg-surface-hover text-muted hover:text-secondary"
+                  )}
+                >
+                  {source.label} {source.count}
+                </button>
+              ))}
+            </div>
+          );
+        })()}
       </div>
 
       {localSkillsLoading ? (
@@ -1062,18 +1193,18 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
           {t("common.loading")}
         </div>
-      ) : visibleLocalSkills.length === 0 ? (
+      ) : visibleLocalSkills.length === 0 && visibleSharedSkills.length === 0 ? (
         <div className="flex min-h-[260px] flex-col items-center justify-center px-4 text-center">
           <Globe className="mb-4 h-12 w-12 text-faint" />
           <h3 className="mb-1.5 text-[14px] font-semibold text-tertiary">
-            {localSkills.length === 0
+            {scannedSkills.length === 0
               ? t("globalWorkspace.localSkills.empty")
               : t("mySkills.noMatch")}
           </h3>
           {localSkills.length === 0 && (
             <button
               onClick={() => setAddDialogOpen(true)}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-accent px-4 py-2 text-[13px] font-medium text-white transition-colors hover:bg-accent-hover"
+              className="app-toolbar-button app-toolbar-button-primary mt-4"
             >
               <Plus className="h-3.5 w-3.5" />
               {t("globalWorkspace.addSkill")}
@@ -1128,8 +1259,11 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
           )}
         >
           {visibleLocalSkills.map((skill) => {
-            const statusMeta = getLocalStatusMeta(t, skill.sync_status);
             const isManaged = !!skill.center_skill_id && managedLocalIds.has(skill.center_skill_id);
+            // The lit dot already says that all is well.
+            const statusMeta = isManaged && skill.sync_status === "in_sync"
+              ? null
+              : getLocalStatusMeta(t, skill.sync_status);
             const key = localSkillKey(skill);
 
             return (
@@ -1147,6 +1281,37 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
                 selectable={isMultiSelect}
                 selected={selectedIds.has(key)}
                 onClick={() => isMultiSelect ? toggleSelect(key) : void openLocalDetail(skill)}
+              />
+            );
+          })}
+          {/* Read-only: actions here resolve paths in the agent's own folder. */}
+          {visibleSharedSkills.map((skill) => {
+            const folder = skill.shared_from ?? "";
+            const owner = ownerOf(folder);
+            return (
+              <WorkspaceSkillCard
+                key={`shared:${folder}:${skill.relative_path}`}
+                viewMode={viewMode}
+                title={skill.name}
+                description={skill.description || skill.relative_path}
+                tags={[
+                  {
+                    label: t("globalWorkspace.localSkills.externalBadge", { folder: shortFolder(folder) }),
+                    title: t("globalWorkspace.localSkills.externalBadgeTooltip", { path: folder }),
+                    className: "gap-1 bg-surface-hover text-muted",
+                    icon: <Link2 className="h-3 w-3" />,
+                  },
+                ]}
+                className={cn("border-dashed", !owner && "cursor-default")}
+                status={{
+                  label: owner
+                    ? t("globalWorkspace.localSkills.readOnlyOpen", { owner: owner.display_name })
+                    : t("globalWorkspace.localSkills.readOnly"),
+                  // A note, not a status pill.
+                  className: "px-0 text-[12px] font-normal text-muted",
+                }}
+                fileCount={skill.files.length}
+                onClick={() => { if (!isMultiSelect) openOwner(folder); }}
               />
             );
           })}
@@ -1227,6 +1392,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
         )}
       </DetailSheet>
 
+      {presetActions.dialogs}
       <ConfirmDialog
         open={!!uploadConfirmSkill}
         title={t("globalWorkspace.localSkills.uploadConfirmTitle")}
@@ -1253,10 +1419,13 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
       <ConfirmDialog
         open={batchUnsyncConfirm}
         title={t("globalWorkspace.removeSkill")}
-        message={t("globalWorkspace.batchRemoveConfirm", {
-          count: selectedUnsyncable.length,
-          agent: currentTool?.display_name ?? "",
-        })}
+        message={[
+          t("globalWorkspace.batchRemoveConfirm", {
+            count: selectedUnsyncable.length,
+            agent: currentTool?.display_name ?? "",
+          }),
+          otherReaders.length > 0 && t("sharedFolder.message", { agents: otherReaders.join(", ") }),
+        ].filter(Boolean).join(" ")}
         details={selectedUnsyncable.map((skill) => skill.name)}
         tone="warning"
         confirmLabel={t("globalWorkspace.removeSkill")}
@@ -1289,6 +1458,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
         onClose={() => setDeleteLocalConfirmSkill(null)}
         onConfirm={() => deleteLocalConfirmSkill ? handleDeleteLocalSkill(deleteLocalConfirmSkill) : Promise.resolve()}
       />
+      {removalDialog}
     </div>
   );
 }

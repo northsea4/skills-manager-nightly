@@ -5,6 +5,124 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.51.0] - 2026-12-25
+
+### Release Overview
+- Add a new skill to your agents right after installing it, and find skills faster: one row of filters that are remembered while the app runs, and a search that also finds agents.
+
+### User-facing
+- **Add to agents right after installing** — The notice after an install has a button for it. The agents you picked last time are already checked, and nothing is added until you confirm. Installed skills on the leaderboard have the same button (#814).
+- **Filters take one row** — How a skill was installed and where it comes from are now in one **Filter** menu, with counts. Tags stay on one row and expand on demand. Next to the title you see how many skills are shown, and one click clears the filters (#813).
+- **Search and filters are remembered** — They are still there when you come back to the page, separately for the Library and each preset, until you quit the app (#813).
+- **Descriptions show two lines** — To add or edit a note, use the **⋯** menu on the card (#813).
+- **⌘K / Ctrl+K also finds agents and the Backup page** — Skills whose name matches come first. A new icon next to the app's title opens it too (#815).
+- **Agent and project pages label only what needs attention** — Skills that are in sync no longer say so (#815).
+- **Removing a skill from an agent has its own icon** — It used to look the same as deleting files (#815).
+
+### Developer & Governance
+- The app's install commands return the ids of the installed skills. The CLI is unchanged (#814).
+- The README pictures show the current interface, with demo data.
+
+## [1.50.0] - 2026-12-25
+
+### Release Overview
+- Skill cards show which agents have a skill, an agent's page shows how much of each preset it has, and three more agents are supported.
+
+### User-facing
+- **See which agents have a skill** — A card shows only the agents that have the skill. The **+** next to them opens a list with a switch for each agent. Before, some could be hidden behind a number (#806).
+- **See how much of a preset is added** — On an agent's or a project's page, each preset says whether it is added, or how much of it. Click it to add it, add the rest or remove it. Before, one click changed the agent at once (#806).
+- **Presets on All Agents ask first** — They are now in an **Add Preset** menu, which names the agents it will change before it adds anything (#806).
+- **Add a preset to the agents you pick** — A preset's own page has a button for it (#806).
+- **Presets come before projects in the sidebar** — The buttons for a new preset and a new project are now on the group headings, folded groups stay folded, and the list fades out while there is more below (#805).
+- **Three more agents** — Freebuff, thanks to @JonathanPitre (#753), CodeArts Doer, thanks to @sunianyu (#796), and Rovo CLI, thanks to @sraizada42 (#789).
+- **Fixed: Escape closed too much** — Pressing it in a confirmation no longer also ends selecting several skills (#806).
+- **Fixed: cards changed height while selecting** — The update label stays where it is (#804).
+- **Fixed: outdated text on the Backup page** — It described GitHub sign-in and the 100 MB limit as planned. Both are already there (#804).
+
+### Developer & Governance
+- **CLI change** (the CLI is the agents' interface): in `skills list`, `skills show` and `skills status`, a skill that contains other skills lists their names in the new `children` field, and `skills list --query` also finds it by those names. Other skills have no such field. Thanks to @sunianyu (#795).
+- An agent without a default project folder, such as Rovo CLI, is no longer resolved to the project's root folder (#789).
+
+## [1.49.0] - 2026-12-24
+
+### Release Overview
+- Updating a skill from Git asks before it overwrites files you edited, a batch update shows every skill it left alone, and an agent's page shows the skills it reads from shared folders.
+
+### User-facing
+- **Your edits in the library are kept until you decide** — Updating a skill from Git used to overwrite files you had edited in the library. Such an update now waits and lists those files, so you can choose. If the installed version can no longer be downloaded, edits still cannot be detected. Thanks to @keros68 (#506, #256).
+- **See every skill a batch update left alone** — When an update would delete or overwrite files, a window lists all of those skills, and you decide one by one. After an automatic update at launch, the notice has a **View** button (#802, #787).
+- **Show only skills with an update** — The Library and the preset pages have a filter for it, and when you select several skills, Update is next to the selection instead of in a menu (#802, #678, #603).
+- **Shared folders an agent also reads** — Some agents read more than one folder, such as `~/.agents/skills`. An agent's card and page name them, and the page lists their skills, read-only, with a filter by folder. Thanks to @Isshin-O (#698).
+- **Fixed: links and folders did not open from the Linux AppImage on some desktops** — Thanks to @MagnanGG (#750, #708).
+- **Fixed: double-clicking the title bar on macOS** — It zooms the window again. Thanks to @northsea4 and @GoodScholar (#800).
+- **Fixed: wide gaps between Russian letters on macOS** — Thanks to @Joynik (#739).
+- **Fixed: names and descriptions cut short** — A `---` inside a value in `SKILL.md` ended the header early, and files that start with a byte order mark showed no name. Thanks to @kolinabir (#791).
+
+### Developer & Governance
+- **CLI change** (the CLI is the agents' interface): `skills update` also holds back an update that would overwrite edited library files. New `held_back_changes` lists each path with its `kind`, `removed` or `overwritten`. `held_back_removals` keeps its format and now includes both (#506).
+- The installed revision of a Git skill is stored in the sync metadata, so edits are still recognized after a restart and on another device (#506).
+- `manage-skills` points agents to the CLI's own `--help` instead of repeating it (#780).
+- The README says which features belong in Skills Manager (#801).
+
+## [1.48.0] - 2026-12-23
+
+### Release Overview
+- Installing more skills from a repository you already use takes one click, a project can use its presets for only the agents you pick, and checking for app updates works behind a shared proxy.
+
+### User-facing
+- **Your repositories on the Git Install tab** — The tab lists the repositories you have installed from. Click one to open its import dialog: skills you don't have yet come first and are ticked, and the ones you have are marked as installed (#786, #611, #694).
+- **Search and a grid in the Git import dialog** — Find a skill by name or description, and see how many are selected. Select All and Deselect All only affect the skills your search shows. Thanks to @Number2099 (#712).
+- **Choose which agents a project's presets are used for** — A project's page has a new row, **Use presets for**: all agents by default, or only the ones you pick. It goes back to all agents the next time you open the project (#783, #700).
+- **Cards stay where they are** — On a preset's page, using a skill's switch no longer moves its card (#782, #702).
+- **Notes in the list view** — A skill with your own note shows the note in place of its description, and searching the Library also finds notes (#782, #754).
+- **Full names in the sidebar** — Point at an agent, project or preset to see a name that is too long to fit (#782, #697).
+- **Fixed: checking for app updates failed behind a shared proxy** — The check used a GitHub service that limits requests per network address. It now reads the release file first and uses that service only as a fallback. Thanks to @zhirogo (#760).
+- **Fixed: a manual backup could be missing from the history** — If an automatic backup had already uploaded your changes, backing up by hand added no version. Now it does. Thanks to @SanzarRehman (#758, #757).
+- **Fixed: OpenCode was not named when it would lose a skill** — OpenCode also reads `~/.agents/skills`, and `.agents/skills` in a project. Removing a skill from there now names OpenCode too. Thanks to @Isshin-O (#785, #698).
+- **Fixed: broken image for skills published by a website** — They now show a globe (#777).
+- What's new has a line at the bottom for giving the project a star on GitHub (#781).
+
+### Developer & Governance
+- **CLI changes** (the CLI is the agents' interface):
+  - Every command has a description, and its `--help` explains the result fields and when it refuses (#779).
+  - Refusals that `--force` or `--shared` can lift say to ask the user first. Codes, `details` and `reason` are unchanged. Without `--json`, a refusal also prints the paths its message leaves out (#779).
+  - An unknown agent error lists the installed agents (#779).
+  - `skills update` and `skills check` take several skills (#779).
+  - `skills check` gains `--offline`: local skills are checked, remote ones are reported as `skipped` with their stored status. It cannot be combined with `--force`. Thanks to @bsbofmusic (#706, #705).
+  - `skills undeploy` from the shared folder refuses without `--shared` when OpenCode is installed (#785).
+  - `skills enable`, `skills disable`, `skills sync`, `presets apply` and `presets deactivate` are hidden from `--help` and still work (#779).
+- The bundled `manage-skills` skill says which CLI version it describes (#778).
+- Review guide: recorded how #765 got through, and to read a contributor's diff before running it (#776, #784).
+
+## [1.47.0] - 2026-12-22
+
+### Release Overview
+- Skills Manager now writes to an agent's folder only when you ask it to, shows what is really on disk, and keeps the edits you made there. The sidebar is shorter, every preset has a page of its own, and a large library with many linked projects no longer brings the app to a standstill.
+
+### User-facing
+- **Behaviour change: nothing is deployed behind your back** — Starting the app, enabling an agent, changing its path and restoring a backup no longer deploy the active preset, and disabling an agent no longer removes its skills. After a restore, the app offers to add the library or a preset to the agents you choose; you can skip that (#761).
+- **Behaviour change: clicking a preset only adds** — Clicking a preset pill adds the skills that are missing, all in one step. If something else is in the way, nothing is written and the app lists the paths. Clicking a preset that is fully installed no longer removes it: use the × next to it, which asks first (#769).
+- **What you see is what is on disk** — A skill counts as deployed only when its link or copy is really in the folder the agent reads. One you deleted by hand is no longer shown as installed (#767).
+- **Your edits in an agent's folder are kept** — With Sync Mode set to Copy, updating, deploying or deleting a skill no longer overwrites or removes a copy you have edited; the app tells you which ones it kept. Removing the skill from that agent asks before deleting the copy. If an agent's or a project's skills folder is a link to the library, removing a skill there no longer deletes it from the library (#759, #768).
+- **Asks before taking a skill from other agents** — Some agents read the same folder: Codex also reads `~/.agents/skills`, for example, where Cline and Warp keep theirs. Removing a skill from such a folder now names the other agents and asks first (#772).
+- **New skills in a repository are pointed out** — When a repository you installed from has gained skills, the Library names them after an update check. Choose the ones you want or dismiss the notice; nothing is installed by itself (#771, #349).
+- **A shorter sidebar** — The Dashboard is gone, and the app opens the workspace you used last. Lobster agents are in the All Agents overview, with a switch between the two kinds. Backup opens from Settings and from the Library toolbar (#773).
+- **Every preset has its own page** — Choose a preset's skills on its page. The Library no longer carries the switches of whichever preset you looked at last; each card shows the presets a skill is in and whether it is deployed (#774).
+- **No more standstill with a large library** — Updating one skill used to rewrite the records of all of them, and each write started two more scans of every project, until twenty ran at once. Unchanged records are no longer written, and scans no longer overlap. Thanks to @FurmaPanda for a very thorough report (#775, #765).
+
+### Developer & Governance
+- **CLI changes** (the CLI is the agents' interface). The bundled `manage-skills` skill describes all of them:
+  - `skills undeploy` and `presets undeploy` refuse a copy that was edited, with `TARGET_CONFLICT`, and change nothing. New `--force` deletes it anyway (#759).
+  - `skills undeploy`, `presets undeploy` and `projects undeploy` with `--agent` refuse when another installed agent reads the same folder, and name it. New `--shared` removes the skill for all of them (#770).
+  - `skills check` gains `new_in_repo`: skills the repository has gained, omitted when empty (#771).
+  - `skills update`, `skills set-source` and `skills remove` gain `kept_copies`; `skills deploy` and `presets deploy` list edited copies in `preserved`. `held_back_removals` now covers library files only (#768).
+  - `deployed_to` and `skills status` no longer list a deployment that is not on disk where the agent reads it (#767).
+  - `agents enable` and `agents disable` only change availability. `skills sync --preset` no longer changes the active preset, and `presets deactivate` no longer switches to another one. `install --sync-preset` deploys whether or not that preset is active, and reports `not_deployed_to` (#761).
+  - `skills deploy` and `presets deploy` report writes that failed, even when an earlier deployment left a record (#769).
+- Presets, agents and the library keep their own load errors, so one that loads no longer hides that another failed (#773).
+- Sync metadata files are written only when their content changes, which also spares the Git backup needless work (#775).
+- README screenshots show the new interface.
+
 ## [1.46.0] - 2026-12-17
 
 ### Release Overview

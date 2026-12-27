@@ -7,7 +7,7 @@ import type { ChangelogEntry } from "../lib/changelog";
 
 const opener = vi.hoisted(() => ({ openUrl: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock("@tauri-apps/plugin-opener", () => opener);
+vi.mock("../lib/openUrl", () => opener);
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: vi.fn() }));
 vi.mock("../context/AppContext", () => ({ useApp: vi.fn() }));
 vi.mock("../lib/tauri", () => ({ getSettings: vi.fn(), setSettings: vi.fn() }));
@@ -56,6 +56,11 @@ describe("WhatsNewDialog", () => {
     await act(async () => link.dispatchEvent(click));
     expect(click.defaultPrevented).toBe(true);
     expect(opener.openUrl).toHaveBeenCalledWith("https://example.com/docs");
+
+    const star = [...container.querySelectorAll("button")].find((b) => b.textContent === "whatsNew.star")!;
+    await act(async () => star.click());
+    expect(opener.openUrl).toHaveBeenLastCalledWith("https://github.com/xingkongliang/skills-manager");
+    expect(onClose).not.toHaveBeenCalled();
 
     const gotIt = [...container.querySelectorAll("button")].find((b) => b.textContent === "whatsNew.gotIt")!;
     await act(async () => gotIt.click());

@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Square, SquareCheck, X, Share2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "../utils";
 import { AgentIcon } from "./AgentIcon";
 import type { ManagedSkill, ToolInfo } from "../lib/tauri";
+import { isDeployedTo } from "../lib/deployMissing";
+import { alsoReadBy } from "../lib/sharedFolders";
 
 interface Props {
   open: boolean;
@@ -12,6 +14,15 @@ interface Props {
   onClose: () => void;
   /** Syncs every selected skill that is not already on those agents. */
   onApply: (agentKeys: string[]) => Promise<void>;
+  /** Agents to start with checked. Keep the reference stable while open. */
+  initialAgents?: string[];
+  /** Wording for a caller other than the library's batch bar. */
+  title?: string;
+  description?: string;
+  /** Shown between the description and the agents. */
+  header?: ReactNode;
+  cancelLabel?: string;
+  applyLabel?: string;
 }
 
 /**
@@ -19,14 +30,26 @@ interface Props {
  * control where one click could either install or remove would make a bulk action
  * ambiguous. Removing stays a per-skill action on the card's agent dots.
  */
-export function BatchSyncAgentDialog({ open, skills, tools, onClose, onApply }: Props) {
+export function BatchSyncAgentDialog({
+  open,
+  skills,
+  tools,
+  onClose,
+  onApply,
+  initialAgents,
+  title,
+  description,
+  header,
+  cancelLabel,
+  applyLabel,
+}: Props) {
   const { t } = useTranslation();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (open) setSelected(new Set());
-  }, [open]);
+    if (open) setSelected(new Set(initialAgents));
+  }, [open, initialAgents]);
 
   useEffect(() => {
     if (!open || loading) return;
@@ -41,9 +64,7 @@ export function BatchSyncAgentDialog({ open, skills, tools, onClose, onApply }: 
     return tools
       .filter((tool) => tool.installed && tool.enabled)
       .map((tool) => {
-        const synced = skills.filter((skill) =>
-          skill.targets.some((target) => target.tool === tool.key)
-        ).length;
+        const synced = skills.filter((skill) => isDeployedTo(skill, tool.key)).length;
         return {
           key: tool.key,
           displayName: tool.display_name,
@@ -69,11 +90,17 @@ export function BatchSyncAgentDialog({ open, skills, tools, onClose, onApply }: 
     });
   };
 
+  // Only what is shown checked: a row that already has everything is not.
+  const chosen = rows
+    .filter((row) => selected.has(row.key) && row.missing > 0)
+    .map((row) => row.key);
+  const alsoAffects = alsoReadBy(chosen, tools);
+
   const handleApply = async () => {
-    if (selected.size === 0) return;
+    if (chosen.length === 0) return;
     setLoading(true);
     try {
-      await onApply(Array.from(selected));
+      await onApply(chosen);
       onClose();
     } finally {
       setLoading(false);
@@ -82,32 +109,36 @@ export function BatchSyncAgentDialog({ open, skills, tools, onClose, onApply }: 
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
-      <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" onClick={onClose} />
+      <div className="absolute inset-0 bg-black/70 backdrop-blur-sm" onClick={loading ? undefined : onClose} />
       <div className="relative w-full max-w-[440px] rounded-xl border border-border bg-surface p-5 shadow-2xl">
         <div className="mb-4 flex items-center justify-between">
           <h2 className="flex items-center gap-2 text-[13px] font-semibold text-primary">
             <Share2 className="h-4 w-4 text-accent-light" />
-            {t("mySkills.batchSyncDialog.title", { count: skills.length })}
+            {title ?? t("mySkills.batchSyncDialog.title", { count: skills.length })}
           </h2>
           <button
             onClick={onClose}
-            className="rounded-md p-1 text-muted outline-none transition-colors hover:text-secondary"
+            disabled={loading}
+            className="rounded-md p-1 text-muted outline-none transition-colors hover:text-secondary disabled:opacity-50"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <p className="mb-3 text-[12px] text-muted">
-          {t("mySkills.batchSyncDialog.description")}
+          {description ?? t("mySkills.batchSyncDialog.description")}
         </p>
+        {header}
 
         {rows.length === 0 ? (
           <p className="text-[12px] text-faint">{t("mySkills.batchSyncDialog.noAgents")}</p>
         ) : (
-          <div className="grid gap-1.5 md:grid-cols-2">
+          <div className="grid max-h-[calc(45vh/var(--app-scale))] gap-1.5 overflow-y-auto">
             {rows.map((row) => {
-              const checked = selected.has(row.key);
               const allSynced = row.missing === 0;
+              // A row that has everything is disabled, so it must not show as
+              // checked (switching the restore dialog's preset can do that).
+              const checked = selected.has(row.key) && !allSynced;
               return (
                 <button
                   key={row.key}
@@ -143,12 +174,19 @@ export function BatchSyncAgentDialog({ open, skills, tools, onClose, onApply }: 
           </div>
         )}
 
+        {alsoAffects.length > 0 && (
+          <p className="pt-3 text-[12px] leading-relaxed text-amber-600 dark:text-amber-400">
+            {t("presetActions.sharedMessage", { agents: alsoAffects.join(", ") })}
+          </p>
+        )}
+
         <div className="flex justify-end gap-2 pt-5">
           <button
             onClick={onClose}
-            className="rounded-lg px-3 py-1.5 text-[13px] font-medium text-tertiary outline-none transition-colors hover:bg-surface-hover hover:text-secondary"
+            disabled={loading}
+            className="rounded-lg px-3 py-1.5 text-[13px] font-medium text-tertiary outline-none transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
           >
-            {t("common.cancel")}
+            {cancelLabel ?? t("common.cancel")}
           </button>
           <button
             onClick={handleApply}
@@ -157,7 +195,7 @@ export function BatchSyncAgentDialog({ open, skills, tools, onClose, onApply }: 
           >
             {loading
               ? t("common.loading")
-              : t("mySkills.batchSyncDialog.apply", { count: pendingCount })}
+              : applyLabel ?? t("mySkills.batchSyncDialog.apply", { count: pendingCount })}
           </button>
         </div>
       </div>

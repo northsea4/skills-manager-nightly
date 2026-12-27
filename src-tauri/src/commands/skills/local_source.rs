@@ -1,6 +1,6 @@
 //! Bind a local source without installing, updating or deploying any files.
 use super::{central_repo, library_dir, sync_metadata, RepoLock, SkillRecord, SkillStore};
-use crate::core::{content_hash::hash_directory_strict, skill_metadata::is_valid_skill_dir};
+use crate::core::{content_hash::hash_skill_directory_strict, skill_metadata::is_valid_skill_dir};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
@@ -166,8 +166,8 @@ pub fn set_local_source(reference: &str, path: &Path, dry_run: bool) -> Result<L
         "The source must be independent of the central library"
     );
     let meta = sync_metadata::source_metadata(skill)?;
-    let library_hash = hash_directory_strict(&library)?;
-    let source_hash = hash_directory_strict(&source)?;
+    let library_hash = hash_skill_directory_strict(&library)?;
+    let source_hash = hash_skill_directory_strict(&source)?;
     let content_changed = library_hash != source_hash;
     let recorded_hash_stale = skill.content_hash.as_deref() != Some(&library_hash);
     let mut conflict = binding_conflict(&tx, &skills, &skill.id, &source)?;
@@ -212,8 +212,8 @@ pub fn set_local_source(reference: &str, path: &Path, dry_run: bool) -> Result<L
     }
     // The repo lock serializes the app, but not edits made in an external editor.
     ensure!(
-        hash_directory_strict(&library)? == report.library_hash
-            && hash_directory_strict(&source)? == report.source_hash,
+        hash_skill_directory_strict(&library)? == report.library_hash
+            && hash_skill_directory_strict(&source)? == report.source_hash,
         "Files changed during comparison. Retry the command"
     );
     ensure!(
@@ -228,6 +228,7 @@ pub fn set_local_source(reference: &str, path: &Path, dry_run: bool) -> Result<L
             ref_: None,
             subpath: None,
             branch: None,
+            revision: None,
         };
         if next != previous {
             // The path stays machine-local. Only a type change needs a sync write.
@@ -360,12 +361,9 @@ mod tests {
                 && row.remote_revision.is_none()
                 && row.last_check_error.is_none()
         );
-        assert!(sync_metadata::source_metadata(&row)
-            .unwrap()
-            .unwrap()
-            .source
-            .ref_
-            .is_none());
+        let metadata = sync_metadata::source_metadata(&row).unwrap().unwrap();
+        assert!(metadata.source.ref_.is_none());
+        assert!(metadata.source.revision.is_none());
         sync_metadata::reindex_from_metadata(&f.store).unwrap();
         let after = f.row();
         assert_eq!(
@@ -373,6 +371,7 @@ mod tests {
             Some(report.local_path.as_str())
         );
         assert_eq!(after.source_type, "local");
+        assert!(after.source_revision.is_none());
         assert_eq!(after.name, "custom");
         assert_eq!(after.central_path, row.central_path);
         assert_eq!(f.store.get_all_skills().unwrap().len(), 1);
@@ -413,7 +412,7 @@ mod tests {
     fn preview_reads_live_wal_and_rejects_library_edits_even_if_record_matches_source() {
         let f = Fixture::new("local");
         let mut row = f.row();
-        row.content_hash = Some(hash_directory_strict(&f.source).unwrap());
+        row.content_hash = Some(hash_skill_directory_strict(&f.source).unwrap());
         f.store.upsert_skill(&row).unwrap();
         fs::write(f.library.join("SKILL.md"), "library edit").unwrap();
         let preview = set_local_source("id", &f.source, true).unwrap();

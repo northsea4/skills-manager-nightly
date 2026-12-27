@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openUrl } from "../lib/openUrl";
 import { writeText as clipboardWriteText } from "@tauri-apps/plugin-clipboard-manager";
 import { cn, compactHomePath } from "../utils";
 import { getErrorMessage } from "../lib/error";
@@ -37,7 +37,6 @@ import {
   type SkillFileContent,
   type SourceSkillDocument,
   type SkillSourceDiff,
-  type SkillToolToggle,
   type ToolInfo,
 } from "../lib/tauri";
 import { SkillSourceDiffViewer } from "./SkillSourceDiffViewer";
@@ -45,7 +44,6 @@ import { DetailSheet } from "./DetailSheet";
 import { SkillMarkdown } from "./SkillMarkdown";
 import { AgentToggleSection, type AgentToggleItem } from "./AgentToggleSection";
 import { SkillProjectsSection } from "./SkillProjectsSection";
-import { SyncDots } from "./SyncDots";
 import { SegmentedTabs, type SegmentedTab } from "./SegmentedTabs";
 import { CardActionMenu, type CardAction } from "./CardActionMenu";
 import { SkillTagEditor } from "./SkillTagEditor";
@@ -60,11 +58,9 @@ interface Props {
   skill: ManagedSkill | null;
   onClose: () => void;
   tools?: ToolInfo[];
-  toolToggles?: SkillToolToggle[] | null;
   togglingTool?: string | null;
+  /** Deploys the skill to the agent, or undeploys it. */
   onToggleTool?: (tool: string, enabled: boolean) => void;
-  /** Whether `toolToggles` belong to the active preset, the only one that deploys. */
-  isActivePreset: boolean;
   projects?: Project[];
   onProjectsChanged?: () => void;
   /** Name of the preset being viewed; null when none is. */
@@ -101,10 +97,8 @@ function SkillDetailPanelContent({
   skill,
   onClose,
   tools,
-  toolToggles,
   togglingTool,
   onToggleTool,
-  isActivePreset,
   projects,
   onProjectsChanged,
   viewedPresetName,
@@ -274,19 +268,38 @@ function SkillDetailPanelContent({
   const activeSourceDiff = currentDiff?.diff ?? null;
   const sourceFailed = currentSource !== null && currentSource.doc === null;
   const sourceDiffFailed = currentDiff !== null && currentDiff.diff === null;
-  const toggleItems: AgentToggleItem[] = (toolToggles ?? []).map((toggle) => ({
-    key: toggle.tool,
-    displayName: toggle.display_name,
-    enabled: toggle.enabled,
-    deployed: toggle.deployed,
-    isAvailable: toggle.installed && toggle.globally_enabled,
-    disabled: !toggle.installed || !toggle.globally_enabled,
-    badgeLabel: !toggle.installed
-      ? t("mySkills.agentToggleNotInstalled")
-      : !toggle.globally_enabled
-        ? t("mySkills.agentToggleDisabledGlobally")
-        : null,
-  }));
+  const deployedTools = new Set(skill.targets.map((target) => target.tool));
+  const knownTools = new Set((tools ?? []).map((tool) => tool.key));
+  const toggleItems: AgentToggleItem[] = [
+    ...(tools ?? []).map((tool) => {
+      const deployed = deployedTools.has(tool.key);
+      const available = tool.installed && tool.enabled;
+      return {
+        key: tool.key,
+        displayName: tool.display_name,
+        deployed,
+        isAvailable: available,
+        // Undeploying needs only the record, so a deployed row stays switchable.
+        disabled: !deployed && !available,
+        badgeLabel: !tool.installed
+          ? t("mySkills.agentToggleNotInstalled")
+          : !tool.enabled
+            ? t("mySkills.agentToggleDisabledGlobally")
+            : null,
+      };
+    }),
+    // Deployed to an agent that no longer exists (a removed custom agent):
+    // still listed, so it can be undeployed.
+    ...[...deployedTools]
+      .filter((key) => !knownTools.has(key))
+      .map((key) => ({
+        key,
+        displayName: key,
+        deployed: true,
+        isAvailable: false,
+        badgeLabel: t("mySkills.agentToggleNotInstalled"),
+      })),
+  ];
 
   const statusBadge =
     skill.update_status === "source_gone"
@@ -395,41 +408,33 @@ function SkillDetailPanelContent({
 
   const aside = (
     <div className="divide-y divide-border-faint">
-      <section className="px-5 py-4">
-        <div className="flex min-w-0 items-center justify-between gap-2">
-          <h3 className="app-section-title min-w-0 truncate">
-            {viewedPresetName ? (
-              <>
-                {t("mySkills.detail.preset")} · <span className="normal-case tracking-normal">{viewedPresetName}</span>
-              </>
-            ) : (
-              t("mySkills.detail.agents")
-            )}
-          </h3>
-          {viewedPresetName && onTogglePreset && (
+      {viewedPresetName && onTogglePreset && (
+        <section className="px-5 py-4">
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            <h3 className="app-section-title min-w-0 truncate">
+              {t("mySkills.detail.preset")} · <span className="normal-case tracking-normal">{viewedPresetName}</span>
+            </h3>
             <ToggleSwitch
               checked={inViewedPreset}
               onChange={onTogglePreset}
               title={inViewedPreset ? t("mySkills.enabledButton") : t("mySkills.enable")}
             />
-          )}
-        </div>
-        {/* Rows only while the skill is in the preset: right after it is
-            switched off, the toggles still in hand belong to the old state. */}
-        {toolToggles && onToggleTool && (inViewedPreset || !viewedPresetName) ? (
+          </div>
+        </section>
+      )}
+
+      <section className="px-5 py-4">
+        <h3 className="app-section-title">{t("mySkills.detail.agents")}</h3>
+        {/* What is deployed where, whatever preset is viewed: the switch
+            deploys or undeploys this skill for that agent and nothing else. */}
+        {tools && onToggleTool && (
           <AgentToggleSection
             className="mt-2"
             items={toggleItems}
             togglingKey={togglingTool}
             onToggle={onToggleTool}
-            showPendingSync={isActivePreset}
           />
-        ) : tools ? (
-          <div className="mt-2">
-            <div className="text-[12px] text-muted">{t("mySkills.detail.deployedTo")}</div>
-            <SyncDots className="mt-1.5 flex-wrap" skill={skill} tools={tools} includeOrphan />
-          </div>
-        ) : null}
+        )}
       </section>
 
       {projects && projects.length > 0 && (

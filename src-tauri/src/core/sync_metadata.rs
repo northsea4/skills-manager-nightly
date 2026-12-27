@@ -30,6 +30,22 @@ pub struct SourceMeta {
     pub ref_: Option<String>,
     pub subpath: Option<String>,
     pub branch: Option<String>,
+    /// The upstream commit the library copy was installed from (git sources).
+    /// It travels with the files so that every device can tell the user's edits
+    /// from upstream's changes: a local record of it would not survive a
+    /// re-index or a sync from another device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
+impl SourceMeta {
+    /// Whether both name the same upstream place, whatever revision each has.
+    pub fn same_origin(&self, other: &Self) -> bool {
+        self.source_type == other.source_type
+            && self.ref_ == other.ref_
+            && self.subpath == other.subpath
+            && self.branch == other.branch
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,43 +140,38 @@ pub(crate) fn write_all_from_db_unlocked(store: &SkillStore) -> Result<()> {
     Ok(())
 }
 
-/// Rewrite one preset member's file, which holds its per-agent toggles, for
-/// callers that change only that member. `write_all_from_db_unlocked` fsyncs
-/// every metadata file, too slow for commands that run once per (skill, agent)
-/// pair. Without a complete scenario snapshot the reindex leaves memberships
-/// to the database, so there is nothing to keep in step.
-pub(crate) fn write_scenario_skill_unlocked(
-    store: &SkillStore,
-    scenario_id: &str,
-    skill_id: &str,
-) -> Result<()> {
-    if !metadata_has_complete_scenario_snapshot() {
-        return Ok(());
-    }
-    let skill_ids = store.get_skill_ids_for_scenario(scenario_id)?;
-    let Some(index) = skill_ids.iter().position(|id| id == skill_id) else {
-        return Ok(());
-    };
-    let tools = store
-        .get_scenario_skill_tool_toggles(scenario_id, skill_id)?
-        .into_iter()
-        .map(|toggle| (toggle.tool, toggle.enabled))
-        .collect::<BTreeMap<_, _>>();
-    write_membership_file(&ScenarioSkillMetaFile {
-        schema_version: SCHEMA_VERSION,
-        scenario_id: scenario_id.to_string(),
-        skill_id: skill_id.to_string(),
-        sort_order: index as i32,
-        tools,
-    })
-}
-
 #[allow(dead_code)]
 pub fn reindex_from_metadata(store: &SkillStore) -> Result<()> {
     // Foreground wait: runs at process startup (GUI and every CLI invocation),
     // which aborts on error — better to wait out transient contention than fail.
     let _lock = RepoLock::acquire_foreground("reindex sync metadata")?;
-    reindex_from_metadata_unlocked(store)
+    reindex_from_metadata_unlocked(store)?;
+    if let Err(err) = write_missing_revisions_unlocked(store) {
+        log::warn!("reindex: cannot record installed revisions: {err:#}");
+    }
+    Ok(())
+}
+
+/// Add the installed revision to metadata written before it was carried. Until
+/// it is there, the first edit makes a re-index forget it, and with it the
+/// means to notice that an update overwrites the edit.
+fn write_missing_revisions_unlocked(store: &SkillStore) -> Result<()> {
+    if !has_complete_skill_snapshot() {
+        return Ok(());
+    }
+    let mut tags = store.get_tags_map()?;
+    for meta in read_skill_files()? {
+        if meta.source.revision.is_some() || !carries_revision(&meta.source.source_type) {
+            continue;
+        }
+        if let Some(skill) = store.get_skill_by_id(&meta.skill_id)? {
+            if skill.source_revision.is_some() {
+                let tags = tags.remove(&skill.id).unwrap_or_default();
+                write_skill_file(&skill, &tags)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn reindex_from_metadata_unlocked(store: &SkillStore) -> Result<()> {
@@ -269,28 +280,46 @@ pub(crate) fn reindex_from_metadata_unlocked(store: &SkillStore) -> Result<()> {
             _ => now,
         };
 
+        let same_source = previous.filter(|prev| {
+            prev.source_type == meta.source.source_type
+                && prev.source_ref == source_ref
+                && prev.source_subpath == meta.source.subpath
+                && prev.source_branch == meta.source.branch
+        });
+        // Unchanged content is still at the revision on record here, which an
+        // update check may have moved past the one in the metadata (#561).
+        // Changed content may have come from another device: what the metadata
+        // says it was installed at holds then, for a local edit as well.
+        let source_revision = same_source
+            .filter(|prev| prev.content_hash.is_some() && prev.content_hash == new_hash)
+            .and_then(|prev| prev.source_revision.clone())
+            .or_else(|| meta.source.revision.clone());
+        // An update check compares revisions, so its result holds as long as
+        // the installed revision does.
+        let same_check = same_source.filter(|prev| prev.source_revision == source_revision);
+
         let record = SkillRecord {
             id: meta.skill_id.clone(),
             name,
             description: parsed.description,
             source_type: meta.source.source_type.clone(),
             source_ref,
-            source_ref_resolved: previous.and_then(|s| s.source_ref_resolved.clone()),
+            source_ref_resolved: same_check.and_then(|s| s.source_ref_resolved.clone()),
             source_subpath: meta.source.subpath.clone(),
             source_branch: meta.source.branch.clone(),
-            source_revision: previous.and_then(|s| s.source_revision.clone()),
-            remote_revision: previous.and_then(|s| s.remote_revision.clone()),
+            source_revision,
+            remote_revision: same_check.and_then(|s| s.remote_revision.clone()),
             central_path,
             content_hash: new_hash,
             enabled: meta.enabled,
             created_at: previous.map(|s| s.created_at).unwrap_or(now),
             updated_at,
             status: "ok".to_string(),
-            update_status: previous
+            update_status: same_check
                 .map(|s| s.update_status.clone())
                 .unwrap_or_else(|| "unknown".to_string()),
-            last_checked_at: previous.and_then(|s| s.last_checked_at),
-            last_check_error: previous.and_then(|s| s.last_check_error.clone()),
+            last_checked_at: same_check.and_then(|s| s.last_checked_at),
+            last_check_error: same_check.and_then(|s| s.last_check_error.clone()),
         };
         store.upsert_skill(&record)?;
         store.set_tags_for_skill(&meta.skill_id, &meta.tags)?;
@@ -487,6 +516,11 @@ fn remove_stale_json_files(dir: &Path, expected_stems: &HashSet<String>) -> Resu
     Ok(())
 }
 
+/// Whether the metadata of such a skill has the commit it was installed at.
+fn carries_revision(source_type: &str) -> bool {
+    matches!(source_type, "git" | "skillssh")
+}
+
 fn write_skill_file(skill: &SkillRecord, tags: &[String]) -> Result<()> {
     let path = relative_skill_path(&skill.central_path)?;
     let tags = sorted_tags(tags);
@@ -519,6 +553,9 @@ fn write_skill_file(skill: &SkillRecord, tags: &[String]) -> Result<()> {
             ref_: source_ref,
             subpath: skill.source_subpath.clone(),
             branch: skill.source_branch.clone(),
+            revision: carries_revision(&skill.source_type)
+                .then(|| skill.source_revision.clone())
+                .flatten(),
         },
     };
     atomic_write_json(
@@ -748,6 +785,15 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let bytes = canonical_json_bytes(value)?;
+    // Every change to one skill passes all of them through here. Writing the
+    // unchanged ones too costs two syncs each, and the watcher reports every
+    // write as a change to the library (#765). A link is replaced even so:
+    // reading the metadata back passes over links.
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        && fs::read(path).is_ok_and(|current| current == bytes)
+    {
+        return Ok(());
+    }
     let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::now_v7()));
     {
         let mut file = fs::File::create(&tmp)?;
@@ -1013,51 +1059,6 @@ mod tests {
 
     /// The single-member write must produce the file a full write would.
     #[test]
-    fn member_write_matches_full_write() {
-        let repo = test_repo();
-        for skill_id in ["skill-1", "skill-2"] {
-            let dir = write_skill_dir(skill_id);
-            repo.store
-                .insert_skill(&sample_skill(skill_id, &dir))
-                .unwrap();
-        }
-        insert_preset_with_member(&repo.store, "p1", "skill-1");
-        repo.store.add_skill_to_scenario("p1", "skill-2").unwrap();
-        write_all_from_db_unlocked(&repo.store).unwrap();
-        // The member at index 1, so a wrong sort_order shows in the file.
-        let skill_id = repo.store.get_skill_ids_for_scenario("p1").unwrap()[1].clone();
-        repo.store
-            .set_scenario_skill_tool_enabled("p1", &skill_id, "claude_code", false)
-            .unwrap();
-        let path = metadata_dir().join(format!("scenario-skills/p1/{skill_id}.json"));
-
-        write_scenario_skill_unlocked(&repo.store, "p1", &skill_id).unwrap();
-        let member_write = fs::read_to_string(&path).unwrap();
-        write_all_from_db_unlocked(&repo.store).unwrap();
-
-        assert!(member_write.contains("claude_code"));
-        assert_eq!(member_write, fs::read_to_string(&path).unwrap());
-    }
-
-    /// Without scenarios/ the reindex leaves presets to the database, so a
-    /// member write has nothing to keep in step and writes nothing.
-    #[test]
-    fn member_write_skips_a_snapshot_without_scenario_metadata() {
-        let repo = test_repo();
-        let skill_dir = write_skill_dir("skill-1");
-        repo.store
-            .insert_skill(&sample_skill("skill-1", &skill_dir))
-            .unwrap();
-        insert_preset_with_member(&repo.store, "p1", "skill-1");
-        // Writes schema.json and skills/ only.
-        ensure_skill_metadata_unlocked(&repo.store, "skill-1").unwrap();
-
-        write_scenario_skill_unlocked(&repo.store, "p1", "skill-1").unwrap();
-
-        assert!(!metadata_dir().join("scenario-skills").exists());
-    }
-
-    #[test]
     fn incomplete_metadata_snapshot_does_not_delete_existing_skills() {
         let repo = test_repo();
         let skill_dir = write_skill_dir("example-skill");
@@ -1145,6 +1146,158 @@ mod tests {
             after.updated_at, 1_000_000,
             "updated_at must not change when skill content is unchanged"
         );
+    }
+
+    /// Install, edit, restart: the edit changes the library copy, and the
+    /// installed revision it is measured against must survive the re-index.
+    #[test]
+    fn reindex_keeps_the_installed_revision_when_the_library_copy_is_edited() {
+        let repo = test_repo();
+        let dir = write_skill_dir("demo");
+        let mut skill = sample_skill("skill-1", &dir);
+        skill.source_type = "git".into();
+        skill.source_ref = Some("https://example.com/original.git".into());
+        skill.source_subpath = Some("skills/demo".into());
+        skill.source_revision = Some("1".repeat(40));
+        skill.remote_revision = Some("2".repeat(40));
+        skill.content_hash = Some(super::super::content_hash::hash_directory(&dir).unwrap());
+        skill.update_status = "update_available".into();
+        repo.store.insert_skill(&skill).unwrap();
+        write_all_from_db_unlocked(&repo.store).unwrap();
+
+        reindex_from_metadata_unlocked(&repo.store).unwrap();
+        let unchanged = repo.store.get_skill_by_id(&skill.id).unwrap().unwrap();
+        assert_eq!(unchanged.source_revision, skill.source_revision);
+
+        fs::write(dir.join("extra.txt"), "edited after install").unwrap();
+        reindex_from_metadata_unlocked(&repo.store).unwrap();
+        let edited = repo.store.get_skill_by_id(&skill.id).unwrap().unwrap();
+        assert_eq!(edited.source_revision, skill.source_revision);
+        // The check compared revisions, and neither moved.
+        assert_eq!(edited.remote_revision, skill.remote_revision);
+        assert_eq!(edited.update_status, "update_available");
+    }
+
+    /// Another device installed a different revision: the synchronized
+    /// metadata wins over the stale local record.
+    #[test]
+    fn reindex_takes_the_installed_revision_from_the_synchronized_metadata() {
+        let repo = test_repo();
+        let dir = write_skill_dir("demo");
+        let mut skill = sample_skill("skill-1", &dir);
+        skill.source_type = "git".into();
+        skill.source_ref = Some("https://example.com/original.git".into());
+        skill.source_revision = Some("1".repeat(40));
+        skill.content_hash = Some(super::super::content_hash::hash_directory(&dir).unwrap());
+        repo.store.insert_skill(&skill).unwrap();
+        skill.source_revision = Some("3".repeat(40));
+        repo.store.update_skill_source_metadata(
+            &skill.id,
+            skill.source_ref.as_deref(),
+            None,
+            None,
+            skill.source_revision.as_deref(),
+        ).unwrap();
+        write_all_from_db_unlocked(&repo.store).unwrap();
+        repo.store.update_skill_source_metadata(
+            &skill.id,
+            skill.source_ref.as_deref(),
+            None,
+            None,
+            Some(&"1".repeat(40)),
+        ).unwrap();
+        repo.store.update_skill_check_state(&skill.id, None, "source_gone", None).unwrap();
+        fs::write(dir.join("new.md"), "from the other device").unwrap();
+
+        reindex_from_metadata_unlocked(&repo.store).unwrap();
+        let after = repo.store.get_skill_by_id(&skill.id).unwrap().unwrap();
+        assert_eq!(after.source_revision, Some("3".repeat(40)));
+        // Updated elsewhere, so the source is back; checks skip `source_gone`.
+        assert_eq!(after.update_status, "unknown");
+    }
+
+    /// A check that finds the skill unchanged at a newer commit records that
+    /// commit (#561) without writing the metadata. A restart must keep it.
+    #[test]
+    fn reindex_keeps_the_revision_an_update_check_moved_to() {
+        let repo = test_repo();
+        let dir = write_skill_dir("demo");
+        let mut skill = sample_skill("skill-1", &dir);
+        skill.source_type = "git".into();
+        skill.source_ref = Some("https://example.com/original.git".into());
+        skill.source_revision = Some("1".repeat(40));
+        skill.content_hash = Some(super::super::content_hash::hash_directory(&dir).unwrap());
+        repo.store.insert_skill(&skill).unwrap();
+        write_all_from_db_unlocked(&repo.store).unwrap();
+        let head = "2".repeat(40);
+        repo.store.update_skill_source_revision(&skill.id, &head).unwrap();
+        repo.store.update_skill_check_state(&skill.id, Some(&head), "up_to_date", None).unwrap();
+
+        reindex_from_metadata_unlocked(&repo.store).unwrap();
+        let after = repo.store.get_skill_by_id(&skill.id).unwrap().unwrap();
+        assert_eq!(after.source_revision.as_ref(), Some(&head));
+        assert_eq!(after.remote_revision.as_ref(), Some(&head));
+        assert_eq!(after.update_status, "up_to_date");
+        assert!(after.last_checked_at.is_some());
+    }
+
+    /// Metadata from before the revision was carried has none; the record's own
+    /// is kept for unchanged content only.
+    #[test]
+    fn reindex_without_a_synchronized_revision_keeps_the_local_one_for_unchanged_content_only() {
+        let repo = test_repo();
+        let dir = write_skill_dir("demo");
+        let mut skill = sample_skill("skill-1", &dir);
+        skill.source_type = "git".into();
+        skill.source_ref = Some("https://example.com/original.git".into());
+        skill.source_revision = Some("1".repeat(40));
+        skill.content_hash = Some(super::super::content_hash::hash_directory(&dir).unwrap());
+        repo.store.insert_skill(&skill).unwrap();
+        write_all_from_db_unlocked(&repo.store).unwrap();
+        let file = metadata_dir().join("skills").join("skill-1.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        json["source"].as_object_mut().unwrap().remove("revision");
+        fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        reindex_from_metadata_unlocked(&repo.store).unwrap();
+        let unchanged = repo.store.get_skill_by_id(&skill.id).unwrap().unwrap();
+        assert_eq!(unchanged.source_revision, skill.source_revision);
+
+        fs::write(dir.join("extra.txt"), "edited").unwrap();
+        reindex_from_metadata_unlocked(&repo.store).unwrap();
+        let edited = repo.store.get_skill_by_id(&skill.id).unwrap().unwrap();
+        assert!(edited.source_revision.is_none());
+    }
+
+    /// Installed before metadata carried the revision: the first launch adds it,
+    /// so an edit made after that no longer makes a re-index forget it.
+    #[test]
+    fn a_launch_adds_the_revision_to_older_metadata() {
+        let repo = test_repo();
+        let dir = write_skill_dir("demo");
+        let mut skill = sample_skill("skill-1", &dir);
+        skill.source_type = "git".into();
+        skill.source_ref = Some("https://example.com/original.git".into());
+        skill.source_revision = Some("1".repeat(40));
+        skill.content_hash = Some(super::super::content_hash::hash_directory(&dir).unwrap());
+        repo.store.insert_skill(&skill).unwrap();
+        repo.store.set_tags_for_skill(&skill.id, &["kept".to_string()]).unwrap();
+        write_all_from_db_unlocked(&repo.store).unwrap();
+        let file = metadata_dir().join("skills").join("skill-1.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        json["source"].as_object_mut().unwrap().remove("revision");
+        fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        reindex_from_metadata(&repo.store).unwrap();
+        fs::write(dir.join("extra.txt"), "edited").unwrap();
+        reindex_from_metadata(&repo.store).unwrap();
+
+        let edited = repo.store.get_skill_by_id(&skill.id).unwrap().unwrap();
+        assert_eq!(edited.source_revision, skill.source_revision);
+        let tags = repo.store.get_tags_map().unwrap();
+        assert_eq!(tags[&skill.id], ["kept"]);
     }
 
     fn insert_preset_with_member(store: &SkillStore, scenario_id: &str, skill_id: &str) {
@@ -1248,6 +1401,54 @@ mod tests {
             .unwrap();
     }
 
+    /// #765: one changed skill used to rewrite the file of every skill, and the
+    /// watcher reported each of them as a change to the library.
+    #[test]
+    fn only_a_changed_record_is_written_again() {
+        let repo = test_repo();
+        stamped_skill(&repo, "s1");
+        stamped_skill(&repo, "s2");
+        write_all_from_db(&repo.store).unwrap();
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let files: Vec<PathBuf> = WalkDir::new(metadata_dir())
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| entry.into_path())
+            .collect();
+        for file in &files {
+            set_mtime(file, long_ago);
+        }
+
+        repo.store
+            .set_tags_for_skill("s1", &["new".to_string()])
+            .unwrap();
+        write_all_from_db(&repo.store).unwrap();
+
+        let written: Vec<_> = files
+            .iter()
+            .filter(|file| fs::metadata(file).unwrap().modified().unwrap() != long_ago)
+            .map(|file| file.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(written, ["s1.json"]);
+        assert!(files.len() > 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_record_is_replaced_by_a_file() {
+        let repo = test_repo();
+        stamped_skill(&repo, "s1");
+        write_all_from_db(&repo.store).unwrap();
+        let record = metadata_dir().join("skills").join("s1.json");
+        let elsewhere = repo._tmp.path().join("elsewhere.json");
+        fs::rename(&record, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &record).unwrap();
+
+        write_all_from_db(&repo.store).unwrap();
+        assert!(fs::symlink_metadata(&record).unwrap().is_file());
+    }
+
     /// #623: an unchanged skill is not read again on the next launch.
     #[test]
     fn reindex_reuses_the_hash_of_an_unchanged_stamp() {
@@ -1263,6 +1464,24 @@ mod tests {
             content_hash_of(&repo.store, "big").as_deref(),
             Some("planted")
         );
+    }
+
+    /// #623 again, for a skill with an installed revision: most of a library.
+    #[test]
+    fn reindex_reuses_the_hash_of_an_unchanged_git_skill() {
+        let repo = test_repo();
+        let dir = stamped_skill(&repo, "big");
+        let mut skill = repo.store.get_skill_by_id("big").unwrap().unwrap();
+        skill.source_type = "git".into();
+        skill.source_ref = Some("https://example.com/original.git".into());
+        skill.source_revision = Some("1".repeat(40));
+        repo.store.upsert_skill(&skill).unwrap();
+        write_all_from_db_unlocked(&repo.store).unwrap();
+        let before = files_read();
+
+        reindex_from_metadata_unlocked(&repo.store).unwrap();
+
+        assert_eq!(files_read(), before, "{dir:?} was read again");
     }
 
     #[test]

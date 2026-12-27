@@ -134,6 +134,20 @@ impl ToolAdapter {
         dirs
     }
 
+    /// The existing folders this agent reads besides its own (#696).
+    pub fn also_reads(&self) -> Vec<PathBuf> {
+        let real = |dir: &PathBuf| dunce::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        let mut seen = vec![real(&self.skills_dir())];
+        let mut dirs = self.additional_existing_scan_dirs();
+        dirs.retain(|dir| {
+            let dir = real(dir);
+            let new = !seen.contains(&dir);
+            seen.push(dir);
+            new
+        });
+        dirs
+    }
+
     pub fn is_installed(&self) -> bool {
         // Product decision: when users explicitly provide a skills path (override/custom),
         // we treat the tool as available so sync can proceed without probing vendor install state.
@@ -239,12 +253,15 @@ pub fn default_tool_adapters() -> Vec<ToolAdapter> {
             project_relative_skills_dir: None,
         },
         ToolAdapter {
+            // OpenCode also reads `~/.agents/skills`, and the folder of that
+            // name in a project (https://opencode.ai/docs/skills/). Discovery
+            // only: deployments land in its own folder.
             key: "opencode".into(),
             display_name: "OpenCode".into(),
             relative_skills_dir: ".config/opencode/skills".into(),
             relative_detect_dir: ".config/opencode".into(),
             additional_detect_dirs: vec![],
-            additional_scan_dirs: vec![],
+            additional_scan_dirs: vec![".agents/skills".into()],
             override_skills_dir: None,
             category: ToolCategory::Coding,
             is_custom: false,
@@ -774,6 +791,20 @@ pub fn default_tool_adapters() -> Vec<ToolAdapter> {
             project_relative_skills_dir: None,
         },
         ToolAdapter {
+            key: "rovo".into(),
+            display_name: "Rovo CLI".into(),
+            relative_skills_dir: ".rovo/skills".into(),
+            relative_detect_dir: ".rovo".into(),
+            additional_detect_dirs: vec![],
+            additional_scan_dirs: vec![],
+            override_skills_dir: None,
+            category: ToolCategory::Coding,
+            is_custom: false,
+            recursive_scan: false,
+            // Only personal skills are documented. Allow an explicit project override.
+            project_relative_skills_dir: Some(String::new()),
+        },
+        ToolAdapter {
             key: "zcode".into(),
             display_name: "ZCode".into(),
             relative_skills_dir: ".zcode/skills".into(),
@@ -785,6 +816,23 @@ pub fn default_tool_adapters() -> Vec<ToolAdapter> {
             is_custom: false,
             recursive_scan: false,
             project_relative_skills_dir: None,
+        },
+        ToolAdapter {
+            // 华为 CodeArts Doer (CodeArts 智能体). User-level skills live in
+            // `~/.codeartsdoer/skills`; every workspace keeps its own
+            // `.codeartsdoer/skills` folder (next to a `ProjectSkillStatus.txt`
+            // marker) — that project folder is what scans/discovery look for.
+            key: "codeartsdoer".into(),
+            display_name: "CodeArts Doer".into(),
+            relative_skills_dir: ".codeartsdoer/skills".into(),
+            relative_detect_dir: ".codeartsdoer".into(),
+            additional_detect_dirs: vec![],
+            additional_scan_dirs: vec![],
+            override_skills_dir: None,
+            category: ToolCategory::Coding,
+            is_custom: false,
+            recursive_scan: false,
+            project_relative_skills_dir: Some(".codeartsdoer/skills".into()),
         },
         ToolAdapter {
             key: "adal".into(),
@@ -1013,6 +1061,32 @@ pub fn default_tool_adapters() -> Vec<ToolAdapter> {
             relative_detect_dir: ".minimax".into(),
             additional_detect_dirs: vec![],
             additional_scan_dirs: vec![".agents/skills".into()],
+            override_skills_dir: None,
+            category: ToolCategory::Coding,
+            is_custom: false,
+            recursive_scan: false,
+            project_relative_skills_dir: None,
+        },
+        ToolAdapter {
+            // Freebuff CLI (`npm install -g freebuff`) loads skills from both
+            // the shared `.agents/skills` root and the Claude-compatible
+            // `.claude/skills` root, globally (`~/.agents/skills`,
+            // `~/.claude/skills`) and per project (`<repo>/.agents/skills`,
+            // `<repo>/.claude/skills`). `.agents/skills` wins on a name clash
+            // and is the cross-agent standard, so that is the deploy target
+            // for both levels; `.claude/skills` is Claude Code's private root
+            // and is not scanned here. See Freebuff's `sdk/src/skills/load-skills.ts`.
+            //
+            // Detection keys off the CLI config dir
+            // (`~/.config/manicode`, or `FREEBUFF_CONFIG_DIR`), which the CLI
+            // resolves from the home directory on every platform — no
+            // `%APPDATA%` branch. See Freebuff's `cli/src/utils/config-dir.ts`.
+            key: "freebuff".into(),
+            display_name: "Freebuff".into(),
+            relative_skills_dir: ".agents/skills".into(),
+            relative_detect_dir: ".config/manicode".into(),
+            additional_detect_dirs: vec![],
+            additional_scan_dirs: vec![],
             override_skills_dir: None,
             category: ToolCategory::Coding,
             is_custom: false,
@@ -1291,6 +1365,25 @@ mod tests {
     }
 
     #[test]
+    fn freebuff_uses_the_shared_agents_skills_root() {
+        let adapter = default_tool_adapters()
+            .into_iter()
+            .find(|adapter| adapter.key == "freebuff")
+            .expect("freebuff adapter should exist");
+
+        assert_eq!(adapter.display_name, "Freebuff");
+        // Freebuff CLI reads `~/.agents/skills` and `<repo>/.agents/skills`.
+        assert_eq!(adapter.relative_skills_dir, ".agents/skills");
+        assert_eq!(adapter.project_relative_skills_dir(), ".agents/skills");
+        assert_eq!(adapter.relative_detect_dir, ".config/manicode");
+        assert!(!adapter.recursive_scan);
+        // `.claude/skills` is Claude Code's own root, not scanned here.
+        assert!(adapter.additional_scan_dirs.is_empty());
+        assert_eq!(adapter.category, ToolCategory::Coding);
+        assert!(!adapter.is_custom);
+    }
+
+    #[test]
     fn custom_omp_agent_collision_keeps_builtin_adapter() {
         let tmp = tempdir().unwrap();
         let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
@@ -1416,6 +1509,16 @@ mod tests {
     }
 
     #[test]
+    fn rovo_uses_native_skills_directory() {
+        let adapter = super::find_adapter("rovo").expect("Rovo CLI adapter should exist");
+        assert_eq!(adapter.display_name, "Rovo CLI");
+        assert_eq!(adapter.relative_detect_dir, ".rovo");
+        assert_eq!(adapter.relative_skills_dir, ".rovo/skills");
+        assert!(adapter.additional_scan_dirs.is_empty());
+        assert_eq!(adapter.category, ToolCategory::Coding);
+    }
+
+    #[test]
     fn zcode_uses_expected_default_paths() {
         let adapter = default_tool_adapters()
             .into_iter()
@@ -1430,5 +1533,18 @@ mod tests {
         assert!(!adapter.is_custom);
         assert!(!adapter.recursive_scan);
         assert!(adapter.additional_scan_dirs.is_empty());
+    }
+
+    #[test]
+    fn codeartsdoer_uses_workspace_skills_dir() {
+        let adapter = default_tool_adapters()
+            .into_iter()
+            .find(|adapter| adapter.key == "codeartsdoer")
+            .expect("codeartsdoer adapter should exist");
+        assert_eq!(adapter.display_name, "CodeArts Doer");
+        assert_eq!(adapter.relative_skills_dir, ".codeartsdoer/skills");
+        assert_eq!(adapter.relative_detect_dir, ".codeartsdoer");
+        assert_eq!(adapter.project_relative_skills_dir(), ".codeartsdoer/skills");
+        assert!(!adapter.recursive_scan);
     }
 }

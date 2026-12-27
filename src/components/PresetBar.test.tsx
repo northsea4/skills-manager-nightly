@@ -1,131 +1,118 @@
 // @vitest-environment jsdom
 import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PresetBar, type PresetBarProps } from "./PresetBar";
-import type { ManagedSkill, Preset } from "../lib/tauri";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { mount, cleanup } from "../test-utils/mount";
+import type { PresetActions } from "../hooks/usePresetActions";
+import type { Preset } from "../lib/tauri";
+import { PresetBar } from "./PresetBar";
 
-const messages = vi.hoisted(() => ({ success: vi.fn(), info: vi.fn(), error: vi.fn() }));
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock("sonner", () => ({ toast: messages }));
-
-const preset: Preset = {
-  id: "frontend", name: "Frontend", description: null, icon: null,
-  sort_order: 0, skill_count: 2, created_at: 0, updated_at: 0,
-};
-const skills = ["design", "testing"].map((id): ManagedSkill => ({
-  id, name: id, description: null, source_type: "local", source_ref: null,
-  source_ref_resolved: null, source_subpath: null, source_branch: null,
-  source_revision: null, remote_revision: null, update_status: "local_only",
-  last_checked_at: null, last_check_error: null, central_path: `/fixture/${id}`,
-  enabled: true, created_at: 0, updated_at: 0, status: "ok", targets: [],
-  preset_ids: [preset.id], tags: [], note: "",
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (key: string, values?: object) => values ? `${key} ${JSON.stringify(values)}` : key }),
+  initReactI18next: { type: "3rdParty", init: () => {} },
 }));
 
-let container: HTMLDivElement;
-let root: Root;
-let props: PresetBarProps;
-
+const row = (name: string, status: "active" | "partial" | "inactive", installed: number) => ({
+  preset: { id: name, name, description: null, icon: null } as Preset, status, installed, total: 9,
+});
+let actions: PresetActions;
 beforeEach(() => {
-  vi.clearAllMocks();
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  container = document.createElement("div");
-  document.body.append(container);
-  root = createRoot(container);
-  props = {
-    presets: [preset], managedSkills: skills, agentKeys: ["codex"],
-    existsInWorkspace: () => false,
-    onAddSkill: vi.fn().mockResolvedValue(undefined),
-    onRemoveSkill: vi.fn().mockResolvedValue(undefined),
-    onComplete: vi.fn().mockResolvedValue(undefined),
+  actions = {
+    agents: [{ key: "codex", display_name: "Codex" }],
+    rows: [row("Everyday", "active", 9), row("Search", "partial", 3), row("Mobile", "inactive", 0)],
+    busyId: null, covered: false, askAdd: vi.fn(), askRemove: vi.fn(), dialogs: <></>,
   };
 });
+afterEach(cleanup);
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  container.remove();
-  vi.unstubAllGlobals();
+const chips = (node: HTMLElement) => Array.from(node.querySelectorAll<HTMLButtonElement>("button[aria-expanded]"));
+const items = (node: HTMLElement) =>
+  Array.from(node.querySelectorAll<HTMLButtonElement>("button:not([aria-expanded])"));
+const click = (element: HTMLElement) => act(() => element.click());
+
+it("says on each preset how much of it is there", () => {
+  const node = mount(<PresetBar actions={actions} />);
+  expect(chips(node).map((chip) => chip.textContent)).toEqual([
+    "EverydaypresetActions.statusAll", "Search3/9", "MobilepresetActions.statusNone",
+  ]);
 });
 
-async function render() {
-  await act(async () => root.render(<PresetBar {...props} />));
-}
-
-async function clickPreset() {
-  const button = container.querySelector<HTMLButtonElement>('[title="Frontend"]');
-  expect(button).not.toBeNull();
-  await act(async () => button!.click());
-}
-
-describe("PresetBar baseline behavior", () => {
-  it("adds every missing skill for each requested agent", async () => {
-    props.agentKeys = ["codex", "claude_code"];
-    await render();
-    await clickPreset();
-    expect(props.onAddSkill).toHaveBeenCalledTimes(4);
-    for (const skill of skills) {
-      for (const agent of props.agentKeys) expect(props.onAddSkill).toHaveBeenCalledWith(skill, agent);
-    }
-    expect(props.onRemoveSkill).not.toHaveBeenCalled();
-    expect(props.onComplete).toHaveBeenCalledOnce();
+it("opens a menu with what fits, and changes nothing before a choice in it", () => {
+  const node = mount(<PresetBar actions={actions} />);
+  const offered = chips(node).map((chip) => {
+    click(chip);
+    const labels = items(node).map((item) => item.textContent);
+    click(chip);
+    return labels;
   });
+  expect(offered).toEqual([
+    ["presetActions.remove"],
+    ["presetActions.addRest", "presetActions.remove"],
+    ["presetActions.add"],
+  ]);
+  expect(actions.askAdd).not.toHaveBeenCalled();
+  expect(actions.askRemove).not.toHaveBeenCalled();
 
-  it("adds only the missing pairs of a partial preset", async () => {
-    props.agentKeys = ["codex", "claude_code"];
-    props.existsInWorkspace = (skill, agent) => skill.id === "design" && agent === "codex";
-    await render();
-    expect(container.textContent).toContain("1/4");
-    await clickPreset();
-    expect(props.onAddSkill).toHaveBeenCalledTimes(3);
-    expect(props.onAddSkill).not.toHaveBeenCalledWith(skills[0], "codex");
-    expect(props.onRemoveSkill).not.toHaveBeenCalled();
-  });
+  click(chips(node)[1]);
+  expect(node.textContent).toContain('presetActions.statusSome {"installed":3,"total":9}');
+  click(items(node)[0]);
+  expect(actions.askAdd).toHaveBeenCalledExactlyOnceWith(actions.rows[1].preset);
+  expect(items(node)).toHaveLength(0);
 
-  it("removes each installed pair of a fully active preset", async () => {
-    props.agentKeys = ["codex", "claude_code"];
-    props.existsInWorkspace = () => true;
-    await render();
-    await clickPreset();
-    expect(props.onRemoveSkill).toHaveBeenCalledTimes(4);
-    expect(props.onAddSkill).not.toHaveBeenCalled();
-    expect(props.onComplete).toHaveBeenCalledOnce();
-  });
+  click(chips(node)[0]);
+  click(items(node)[0]);
+  expect(actions.askRemove).toHaveBeenCalledExactlyOnceWith(actions.rows[0].preset);
+});
 
-  it("counts fully deployed logical skills across multiple agents", async () => {
-    props.agentKeys = ["codex", "claude_code"];
-    props.statusMode = "logical-skill";
-    props.existsInWorkspace = (skill, agent) => skill.id === "design" || agent === "codex";
-    await render();
-    expect(container.textContent).toContain("1/2");
-    await clickPreset();
-    expect(props.onAddSkill).toHaveBeenCalledExactlyOnceWith(skills[1], "claude_code");
-  });
+it("gives no number that several agents would not share", () => {
+  actions.agents = [{ key: "codex", display_name: "Codex" }, { key: "cursor", display_name: "Cursor" }];
+  const node = mount(<PresetBar actions={actions} />);
+  expect(chips(node)[1].textContent).toBe("SearchpresetActions.statusPart");
+});
 
-  it.each(["skills", "agents"])("hides presets with no %s", async (empty) => {
-    if (empty === "skills") props.managedSkills = [];
-    else props.agentKeys = [];
-    await render();
-    expect(container.querySelector("button")).toBeNull();
-  });
+it("closes a menu when the focus moves on to the next preset", () => {
+  const node = mount(<PresetBar actions={actions} />);
+  document.body.append(node);
+  const [first, second] = chips(node);
+  act(() => first.focus());
+  click(first);
+  act(() => items(node)[0].focus());
+  expect(first.getAttribute("aria-expanded")).toBe("true");
+  act(() => second.focus());
+  expect(first.getAttribute("aria-expanded")).toBe("false");
+});
 
-  it("reports a failed addition, continues other pairs and refreshes", async () => {
-    vi.mocked(props.onAddSkill).mockRejectedValueOnce(new Error("Target is not managed"));
-    await render();
-    await clickPreset();
-    expect(props.onAddSkill).toHaveBeenCalledTimes(2);
-    expect(messages.error).toHaveBeenCalledWith(expect.stringContaining("Target is not managed"));
-    expect(props.onComplete).toHaveBeenCalledOnce();
-    expect(container.querySelector<HTMLButtonElement>("button")!.disabled).toBe(false);
-  });
+it("takes no second order while one is carried out", () => {
+  actions.busyId = "Search";
+  const node = mount(<PresetBar actions={actions} />);
+  click(chips(node)[2]);
+  expect(items(node).map((item) => item.disabled)).toEqual([true]);
+});
 
-  it("disables the chip while a write is pending", async () => {
-    let finish!: () => void;
-    vi.mocked(props.onAddSkill).mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
-    await render();
-    await clickPreset();
-    expect(container.querySelector<HTMLButtonElement>("button")!.disabled).toBe(true);
-    await act(async () => finish());
-    expect(props.onComplete).toHaveBeenCalledOnce();
-    expect(container.querySelector<HTMLButtonElement>("button")!.disabled).toBe(false);
-  });
+it("shows which agents the presets are for, and keeps the choice reachable without any", () => {
+  const agents = [{ key: "codex", display_name: "Codex" }, { key: "cursor", display_name: "Cursor" }];
+  const onChange = vi.fn();
+  const node = mount(<PresetBar actions={actions} agentPicker={{ agents, selected: [], onChange }} />);
+  expect(chips(node)[0].textContent).toBe("globalWorkspace.allAgents");
+  click(chips(node)[0]);
+  click(items(node).find((item) => item.textContent === "Cursor")!);
+  expect(onChange).toHaveBeenCalledExactlyOnceWith(["cursor"]);
+
+  actions.rows = [];
+  const gone = mount(<PresetBar actions={actions} agentPicker={{ agents, selected: ["amp"], onChange }} />);
+  expect(chips(gone).map((chip) => chip.textContent)).toEqual(["amp"]);
+});
+
+it("leaves out a picked agent that was turned off since", () => {
+  const agents = [{ key: "codex", display_name: "Codex" }, { key: "cursor", display_name: "Cursor" }];
+  const onChange = vi.fn();
+  const node = mount(<PresetBar actions={actions} agentPicker={{ agents, selected: ["amp", "cursor"], onChange }} />);
+  expect(chips(node)[0].textContent).toBe("Cursor");
+  click(chips(node)[0]);
+  click(items(node).find((item) => item.textContent === "Codex")!);
+  expect(onChange).toHaveBeenCalledExactlyOnceWith(["cursor", "codex"]);
+});
+
+it("is not there without presets", () => {
+  actions.rows = [];
+  expect(mount(<PresetBar actions={actions} />).childElementCount).toBe(0);
 });

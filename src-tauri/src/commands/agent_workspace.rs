@@ -49,6 +49,28 @@ fn read_agent_local_skills(
     )
 }
 
+/// The skills `adapter` also reads from folders other than its own (#696).
+/// `shared_from` names the folder; the page shows them read-only.
+fn read_shared_skills(
+    adapter: &tool_adapters::ToolAdapter,
+) -> Vec<project_scanner::ProjectSkillInfo> {
+    let mut shared = Vec::new();
+    for dir in adapter.also_reads() {
+        let folder = dir.to_string_lossy().to_string();
+        for mut skill in project_scanner::read_linked_workspace_skills(
+            &dir,
+            None,
+            &adapter.key,
+            &adapter.display_name,
+            adapter.recursive_scan,
+        ) {
+            skill.shared_from = Some(folder.clone());
+            shared.push(skill);
+        }
+    }
+    shared
+}
+
 fn enrich_center_status(
     mut skills: Vec<project_scanner::ProjectSkillInfo>,
     all_managed: &[SkillRecord],
@@ -139,15 +161,21 @@ fn find_verified_center_match<'a>(
         .map(|(managed, _)| managed)
 }
 
+/// `own_only` leaves out the folders the agent also reads. The overview asks
+/// for every agent at once, and most of them read the same shared folder.
 #[tauri::command]
 pub async fn get_global_local_skills(
     store: State<'_, Arc<SkillStore>>,
     agent: String,
+    own_only: Option<bool>,
 ) -> Result<Vec<project_scanner::ProjectSkillInfo>, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let adapter = adapter_for_agent(&store, &agent)?;
-        let skills = read_agent_local_skills(&adapter);
+        let mut skills = read_agent_local_skills(&adapter);
+        if !own_only.unwrap_or(false) {
+            skills.extend(read_shared_skills(&adapter));
+        }
         let all_managed = store.get_all_skills().map_err(AppError::db)?;
         let all_targets = store.get_all_targets().map_err(AppError::db)?;
         let tags_map = store.get_tags_map().unwrap_or_default();
@@ -518,21 +546,13 @@ pub fn backfill_stranded_agent_targets(store: &SkillStore) -> usize {
             // we now run concurrently with the user (post-#248 the backfill is
             // off the setup path). Re-hash both sides of THIS skill immediately
             // before writing so an edit made since the scan is never clobbered
-            // by the central copy. One dir each — cheap. Explicit existence
-            // checks because hash_directory treats a missing dir like an empty
-            // one instead of failing.
+            // by the central copy. One dir each — cheap. Not by hash, which does
+            // not see an edited `.gitignore`. Fail closed: if either side can't
+            // be read, don't write.
             let local_path = Path::new(&skill.path);
             let center_path = Path::new(&matched.central_path);
             let fresh_match = local_path.exists()
-                && center_path.exists()
-                && match (
-                    content_hash::hash_directory(local_path),
-                    content_hash::hash_directory(center_path),
-                ) {
-                    (Ok(local), Ok(center)) => local == center,
-                    // Fail closed: if either side can't be read, don't write.
-                    _ => false,
-                };
+                && sync_engine::copy_is_unedited(local_path, center_path, &[]).unwrap_or(false);
             if !fresh_match {
                 log::info!(
                     "backfill: skipping stranded skill '{}' on agent '{}': content changed since scan",
@@ -543,7 +563,7 @@ pub fn backfill_stranded_agent_targets(store: &SkillStore) -> usize {
             }
 
             // AdoptExisting: this repairs a target row that was never written,
-            // so no record vouches for the directory. The hash equality check
+            // so no record vouches for the directory. The comparison
             // above is what makes overwriting it safe.
             match scenario_service::sync_single_skill_to_tool(
                 store,
@@ -693,7 +713,8 @@ fn delete_agent_local_skill(
 mod tests {
     use super::{
         backfill_stranded_agent_targets, enrich_center_status,
-        import_agent_local_skill_to_center, update_agent_local_skill_from_center,
+        import_agent_local_skill_to_center, read_shared_skills,
+        update_agent_local_skill_from_center,
     };
     use crate::core::content_hash;
     use crate::core::project_scanner::ProjectSkillInfo;
@@ -766,18 +787,19 @@ mod tests {
             })
             .unwrap();
         store.add_skill_to_scenario("active", &skill_id).unwrap();
-        for adapter in tool_adapters::enabled_installed_adapters(&store) {
-            if adapter.key != "hermes" {
-                store
-                    .set_scenario_skill_tool_enabled("active", &skill_id, &adapter.key, false)
-                    .unwrap();
-            }
-        }
+        // Hermes is the only agent the deploy below may reach; the others
+        // resolve under the real `$HOME`.
+        let others: Vec<String> = tool_adapters::all_tool_adapters(&store)
+            .into_iter()
+            .map(|adapter| adapter.key)
+            .filter(|key| key != "hermes")
+            .collect();
+        crate::core::tool_service::set_disabled_tools(&store, &others).unwrap();
         store.set_active_scenario("active").unwrap();
         let desired = scenario_service::collect_scenario_sync_targets(&store, "active").unwrap();
         assert_eq!(desired.len(), 1);
         assert_eq!(desired[0].target, nested_skill);
-        scenario_service::sync_skill_to_active_scenario(&store, "active", &skill_id).unwrap();
+        scenario_service::deploy_skill_to_enabled_agents(&store, &skill_id).unwrap();
         assert!(!skills_root.join("github").join("SKILL.md").exists());
         assert_eq!(
             std::fs::read_to_string(other_skill.join("mine.txt")).unwrap(),
@@ -787,6 +809,34 @@ mod tests {
             store.get_all_targets().unwrap()[0].target_path,
             nested_skill.to_string_lossy()
         );
+
+        // Hermes pointed at another spelling of the same folder: the nested
+        // deployment is still where it reads, so a sync keeps it in place
+        // instead of moving it out and redeploying at the top level.
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("hermes-alias");
+            std::os::unix::fs::symlink(&skills_root, &alias).unwrap();
+            store
+                .set_setting(
+                    "custom_tool_paths",
+                    &serde_json::json!({ "hermes": alias.to_string_lossy() }).to_string(),
+                )
+                .unwrap();
+            let desired =
+                scenario_service::collect_scenario_sync_targets(&store, "active").unwrap();
+            let refused = scenario_service::sync_desired_targets(&store, &desired).unwrap();
+            assert!(refused.is_empty(), "{refused:?}");
+            let outcome =
+                scenario_service::deploy_skill_to_enabled_agents(&store, &skill_id).unwrap();
+            assert!(outcome.failed.is_empty(), "{outcome:?}");
+            assert!(nested_skill.join("SKILL.md").exists());
+            assert!(!skills_root.join("github").join("SKILL.md").exists());
+            assert_eq!(
+                std::fs::read_to_string(other_skill.join("mine.txt")).unwrap(),
+                "keep this category"
+            );
+        }
 
         central_repo::set_test_base_dir_override(None);
     }
@@ -895,6 +945,43 @@ mod tests {
     }
 
     #[test]
+    fn skills_from_other_folders_name_their_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let own_dir = tmp.path().join("own");
+        let shared_dir = tmp.path().join("shared");
+        for (dir, name) in [(&own_dir, "alpha"), (&shared_dir, "beta")] {
+            let skill = dir.join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(skill.join("SKILL.md"), format!("---\nname: {name}\n---\n")).unwrap();
+        }
+        let path = |dir: &std::path::Path| dir.to_string_lossy().to_string();
+        let adapter = tool_adapters::ToolAdapter {
+            key: "test_agent".into(),
+            display_name: "Test Agent".into(),
+            relative_skills_dir: String::new(),
+            relative_detect_dir: String::new(),
+            additional_detect_dirs: vec![],
+            // Its own folder under another spelling and a missing one are left out.
+            additional_scan_dirs: vec![
+                path(&own_dir.join(".")),
+                path(&tmp.path().join("missing")),
+                path(&shared_dir),
+            ],
+            override_skills_dir: Some(path(&own_dir)),
+            is_custom: true,
+            recursive_scan: false,
+            project_relative_skills_dir: None,
+            category: Default::default(),
+        };
+
+        assert_eq!(adapter.also_reads(), [shared_dir.clone()]);
+        let shared = read_shared_skills(&adapter);
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].name, "beta");
+        assert_eq!(shared[0].shared_from, Some(path(&shared_dir)));
+    }
+
+    #[test]
     fn enriching_agent_local_skills_copies_center_tags() {
         let skill = ProjectSkillInfo {
             name: "local-tool".to_string(),
@@ -910,6 +997,7 @@ mod tests {
             in_center: false,
             sync_status: "project_only".to_string(),
             center_skill_id: None,
+            shared_from: None,
             last_modified_at: None,
             content_hash: Some("same-hash".to_string()),
         };
@@ -1243,6 +1331,12 @@ mod tests {
 
         // Stranded precondition: no targets at all.
         assert!(store.get_all_targets().unwrap().is_empty());
+
+        // Equal by hash, which does not see `.gitignore`: not ours to replace.
+        std::fs::write(skill_dir.join(".gitignore"), "mine\n").unwrap();
+        assert_eq!(backfill_stranded_agent_targets(&store), 0);
+        std::fs::remove_file(skill_dir.join(".gitignore")).unwrap();
+        store.set_setting(super::BACKFILL_SIG_KEY, "").unwrap();
 
         let repaired = backfill_stranded_agent_targets(&store);
         assert_eq!(repaired, 1);

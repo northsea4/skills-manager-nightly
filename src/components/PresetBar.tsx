@@ -1,189 +1,147 @@
-import { useCallback, useMemo, useState } from "react";
-import { Check, Loader2, X } from "lucide-react";
+import type { ComponentProps, ReactNode } from "react";
+import { Check, ChevronDown, Loader2, Minus, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { toast } from "sonner";
 import { cn } from "../utils";
-import { computePresetStatus, type PresetStatusMode } from "../lib/presetStatus";
+import { usePopover } from "../hooks/usePopover";
+import type { PresetActions } from "../hooks/usePresetActions";
 import { getPresetIconOption } from "../lib/presetIcons";
-import type { ManagedSkill, Preset } from "../lib/tauri";
-import { getErrorMessage } from "../lib/error";
+import { presetStatusText } from "../lib/presetStatus";
+import { MenuItem } from "./CardActionMenu";
+import { PresetAgentPicker } from "./PresetAgentPicker";
 
-export interface PresetBarProps {
-  presets: Preset[];
-  managedSkills: ManagedSkill[];
-  agentKeys: string[];
-  existsInWorkspace: (skill: ManagedSkill, agentKey: string) => boolean;
-  onAddSkill: (skill: ManagedSkill, agentKey: string) => Promise<void>;
-  onRemoveSkill: (skill: ManagedSkill, agentKey: string) => Promise<void>;
-  onComplete: () => Promise<void>;
-  /** Asked before a preset's copies are removed; resolving false cancels. */
-  confirmRemove?: (pairs: { skill: ManagedSkill; agentKey: string }[]) => Promise<boolean>;
-  /** Whether the status badge counts agent copies or logical skills. */
-  statusMode?: PresetStatusMode;
+interface Props {
+  actions: PresetActions;
+  /** For a page with several agents: which of them the presets are for. */
+  agentPicker?: ComponentProps<typeof PresetAgentPicker>;
 }
 
-export function PresetBar({
-  presets,
-  managedSkills,
-  agentKeys,
-  existsInWorkspace,
-  onAddSkill,
-  onRemoveSkill,
-  onComplete,
-  confirmRemove,
-  statusMode = "agent-pair",
-}: PresetBarProps) {
+/**
+ * The presets of a page in a row, each with how much of it is there. A click
+ * only opens a menu; these must not look like the filter pills below them.
+ */
+export function PresetBar({ actions, agentPicker }: Props) {
   const { t } = useTranslation();
-  const [loadingKey, setLoadingKey] = useState<string | null>(null);
+  const { rows } = actions;
 
-  const statuses = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof computePresetStatus>>();
-    for (const preset of presets) {
-      map.set(
-        preset.id,
-        computePresetStatus(preset, managedSkills, agentKeys, existsInWorkspace, statusMode)
-      );
-    }
-    return map;
-  }, [presets, managedSkills, agentKeys, existsInWorkspace, statusMode]);
+  if (rows.length === 0 && !agentPicker) return null;
 
-  const visiblePresets = useMemo(
-    () => presets.filter((p) => statuses.get(p.id)?.status !== "empty"),
-    [presets, statuses]
-  );
-
-  const handleActivate = useCallback(async (preset: Preset) => {
-    setLoadingKey(`${preset.id}-add`);
-    try {
-      const presetSkills = managedSkills.filter((s) => s.preset_ids.includes(preset.id));
-      let added = 0, skipped = 0, failed = 0;
-      const failures: string[] = [];
-      for (const skill of presetSkills) {
-        for (const agentKey of agentKeys) {
-          if (existsInWorkspace(skill, agentKey)) { skipped++; continue; }
-          try { await onAddSkill(skill, agentKey); added++; }
-          catch (e) { failed++; failures.push(getErrorMessage(e, t("common.error"))); }
-        }
-      }
-      if (added > 0) {
-        toast.success(t("presetActions.addedToast", { added, skipped }));
-      } else if (failed === 0) {
-        toast.info(t("presetActions.nothingToAdd"));
-      }
-      if (failed > 0) {
-        toast.error(
-          [t("presetActions.partialFailedToast", { count: failed }), failures[0]]
-            .filter(Boolean)
-            .join(" — "),
-        );
-      }
-      await onComplete();
-    } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
-    } finally {
-      setLoadingKey(null);
-    }
-  }, [agentKeys, existsInWorkspace, managedSkills, onAddSkill, onComplete, t]);
-
-  const handleDeactivate = useCallback(async (preset: Preset) => {
-    const pairs = managedSkills
-      .filter((s) => s.preset_ids.includes(preset.id))
-      .flatMap((skill) =>
-        agentKeys
-          .filter((agentKey) => existsInWorkspace(skill, agentKey))
-          .map((agentKey) => ({ skill, agentKey }))
-      );
-    // Busy before asking, so a second click cannot start another removal.
-    setLoadingKey(`${preset.id}-remove`);
-    try {
-      if (confirmRemove && !(await confirmRemove(pairs))) return;
-      let removed = 0, failed = 0;
-      const failures: string[] = [];
-      for (const { skill, agentKey } of pairs) {
-        try { await onRemoveSkill(skill, agentKey); removed++; }
-        catch (e) { failed++; failures.push(getErrorMessage(e, t("common.error"))); }
-      }
-      if (removed > 0) {
-        toast.success(t("presetActions.removedToast", { removed }));
-      } else if (failed === 0) {
-        toast.info(t("presetActions.nothingToRemove"));
-      }
-      if (failed > 0) {
-        toast.error(
-          [t("presetActions.partialFailedToast", { count: failed }), failures[0]]
-            .filter(Boolean)
-            .join(" — "),
-        );
-      }
-      await onComplete();
-    } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
-    } finally {
-      setLoadingKey(null);
-    }
-  }, [agentKeys, confirmRemove, existsInWorkspace, managedSkills, onComplete, onRemoveSkill, t]);
-
-  if (visiblePresets.length === 0) return null;
-
-  const busy = loadingKey !== null;
+  // Presets go to those picked that are still in use. With none left it says
+  // whom the choice was for: it must not read as "all of them".
+  const inUse = agentPicker?.agents.filter(({ key }) => agentPicker.selected.includes(key)) ?? [];
+  const picked = inUse.length > 0 ? inUse.map((agent) => agent.display_name) : agentPicker?.selected;
 
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-      <span className="shrink-0 text-[12px] text-muted">{t("sidebar.presets")}</span>
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-        {visiblePresets.map((preset) => {
-          const s = statuses.get(preset.id)!;
-          const presetIcon = getPresetIconOption(preset);
-          const Icon = presetIcon.icon;
-          const isLoading = loadingKey?.startsWith(preset.id) ?? false;
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="mr-0.5 text-[12px] text-muted">
+        {t(agentPicker ? "project.presetAgents" : "sidebar.presets")}
+      </span>
+      {agentPicker && (
+        <BarMenu
+          width={300}
+          maxHeight={320}
+          trigger={
+            <span className="max-w-[200px] truncate">
+              {picked?.join(", ") || t("globalWorkspace.allAgents")}
+            </span>
+          }
+        >
+          {() => <PresetAgentPicker {...agentPicker} />}
+        </BarMenu>
+      )}
+      {agentPicker && rows.length > 0 && <span aria-hidden="true" className="mx-1 h-5 w-px bg-border-subtle" />}
+      {rows.map((row) => <PresetChip key={row.preset.id} row={row} actions={actions} />)}
+    </div>
+  );
+}
 
-          return (
-            <div key={preset.id} className="inline-flex shrink-0 items-center gap-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  if (busy) return;
-                  if (s.status === "active") handleDeactivate(preset);
-                  else handleActivate(preset);
-                }}
-                disabled={busy}
-                title={preset.description ? `${preset.name} — ${preset.description}` : preset.name}
-                className={cn(
-                  "inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] font-medium transition-colors disabled:opacity-50",
-                  s.status === "active"
-                    ? `${presetIcon.activeClass} ${presetIcon.colorClass}`
-                    : s.status === "partial"
-                    ? "border-amber-400/50 bg-amber-500/8 text-amber-600 dark:text-amber-400 hover:bg-amber-500/12"
-                    : "border-border-subtle text-faint hover:border-border hover:text-muted"
-                )}
-              >
-                {isLoading
-                  ? <Loader2 className="h-3 w-3 animate-spin" />
-                  : <Icon className="h-3 w-3" />}
-                <span className="max-w-[140px] truncate">{preset.name}</span>
-                {s.status === "active" && <Check className="h-3 w-3 shrink-0" />}
-                {s.status === "partial" && (
-                  <span className="rounded-full bg-amber-500/20 px-1.5 py-px text-[11px] font-semibold">
-                    {s.installed}/{s.total}
-                  </span>
-                )}
-              </button>
-              {s.status === "partial" && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => { if (!busy) void handleDeactivate(preset); }}
-                  title={t("presetActions.removePreset", { name: preset.name })}
-                  aria-label={t("presetActions.removePreset", { name: preset.name })}
-                  className="rounded-md p-1 text-amber-600 transition-colors hover:bg-amber-500/12 disabled:opacity-50 dark:text-amber-400"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
-            </div>
-          );
-        })}
-      </div>
+function PresetChip({ row, actions }: { row: PresetActions["rows"][number]; actions: PresetActions }) {
+  const { t } = useTranslation();
+  const { agents, busyId, askAdd, askRemove } = actions;
+  const { preset, status, installed, total } = row;
+  const { icon: Icon, colorClass } = getPresetIconOption(preset);
+
+  return (
+    <BarMenu
+      width={200}
+      title={preset.description ?? undefined}
+      trigger={
+        <>
+          {busyId === preset.id
+            ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            : <Icon className={cn("h-3.5 w-3.5 shrink-0", colorClass)} />}
+          <span className="max-w-[140px] truncate text-secondary">{preset.name}</span>
+          <span className="inline-flex items-center gap-0.5 text-[12px] font-normal tabular-nums">
+            {status === "active" && <Check className="h-3 w-3 text-accent-light" />}
+            {status === "partial"
+              // Of several agents each may have other skills: the menu says more.
+              ? agents.length === 1 ? `${installed}/${total}` : t("presetActions.statusPart")
+              : t(status === "active" ? "presetActions.statusAll" : "presetActions.statusNone")}
+          </span>
+        </>
+      }
+    >
+      {(close) => (
+        <>
+          <p className="px-2 pb-1.5 pt-1 text-[12px] text-muted tabular-nums">
+            {presetStatusText(t, row, agents.length)}
+          </p>
+          {status !== "active" && (
+            <MenuItem
+              label={t(status === "partial" ? "presetActions.addRest" : "presetActions.add")}
+              icon={<Plus className="h-3.5 w-3.5" />}
+              disabled={busyId !== null}
+              onSelect={() => { close(); askAdd(preset); }}
+            />
+          )}
+          {status !== "inactive" && (
+            <MenuItem
+              label={t("presetActions.remove")}
+              icon={<Minus className="h-3.5 w-3.5" />}
+              disabled={busyId !== null}
+              onSelect={() => { close(); askRemove(preset); }}
+            />
+          )}
+        </>
+      )}
+    </BarMenu>
+  );
+}
+
+function BarMenu({ trigger, title, width, maxHeight = 160, children }: {
+  trigger: ReactNode;
+  title?: string;
+  width: number;
+  maxHeight?: number;
+  children: (close: () => void) => ReactNode;
+}) {
+  const { open, setOpen, containerRef, menuClassName, maxHeight: room } = usePopover({ width, maxHeight, align: "left" });
+  return (
+    <div
+      ref={containerRef}
+      className="relative"
+      // Tabbing on to the next one: their menus would cover each other.
+      onBlur={(e) => {
+        if (open && e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+      }}
+    >
+      <button
+        type="button"
+        title={title}
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className={cn("app-toolbar-button app-toolbar-button-secondary h-[34px] focus-visible:ring-2 focus-visible:ring-accent", open && "bg-surface-hover text-secondary")}
+      >
+        {trigger}
+        <ChevronDown className="h-3 w-3 shrink-0" />
+      </button>
+      {open && (
+        <div
+          className={cn(menuClassName, "overflow-y-auto rounded-lg border border-border bg-surface p-1 shadow-lg")}
+          style={{ width, maxHeight: room }}
+        >
+          {children(() => setOpen(false))}
+        </div>
+      )}
     </div>
   );
 }
